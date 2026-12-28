@@ -311,6 +311,15 @@ Diagnostics are read-only. TUN diagnostics inspect authoritative daemon/session,
 route, resolver, connectivity, IPv6, and bounded PMTU evidence without repairing
 networking or expanding cleanup authority.
 
+When TUN is inactive, the daemon can identify the latest failed TUN attempt
+until a new attempt starts, another report replaces it, or the daemon restarts.
+An earlier saved result is marked `historical: true` in JSON. A current failure
+has a `failure_phase` and no historical marker. If saving fails, the daemon
+returns the initiating failure and a failed `report-persistence` check without
+a `report_path`. The `lifecycle-failure-*` check records the original failure
+and, when available, the scoped DNS result and duration. The primary
+classification also considers supplementary probes and can differ.
+
 ### Logs
 
 ```bash

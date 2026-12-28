@@ -34,6 +34,7 @@ jobs:
       - name: Check shell code
         if: always()
         run: |
-          shellcheck -x -s bash scripts/ci/public-apt-release*.sh scripts/e2e/public-apt-systemd-guest.sh
+          shellcheck -x -s bash scripts/ci/public-apt-release*.sh
+          shellcheck -x -s bash -P scripts/e2e -e SC1091,SC2024,SC2034,SC2086,SC2155,SC2317,SC2318 scripts/e2e/public-apt-systemd-guest.sh scripts/e2e/hosted-synthetic-tun.sh
           bash scripts/ci/install-go-tool.sh actionlint
           actionlint

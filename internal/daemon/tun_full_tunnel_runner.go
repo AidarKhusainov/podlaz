@@ -61,7 +61,7 @@ type fullTunnelTransactionRunner struct {
 	verifyPrivacyEnvelope       func(context.Context) error
 	cleanupPrivacyEnvelope      func(context.Context) error
 	collectFailureDiagnostics   func(context.Context, string, planner.TunPlan, error) tunFailureDiagnosticSummary
-	finalizeFailureDiagnostics  func(context.Context, tunFailureDiagnosticSummary, string)
+	finalizeFailureDiagnostics  func(context.Context, tunFailureDiagnosticSummary, string) tunFailureDiagnosticSummary
 	commitActiveState           func(txstate.TransactionStore, string, fullTunnelCoreHandle, xrayState) error
 	rollbackTransaction         func(context.Context, string, planner.TunPlan, tunPlanExecutor, tunRollbackChildStopper) error
 }
@@ -133,21 +133,12 @@ func (r *fullTunnelTransactionRunner) run(ctx context.Context) (xrayState, error
 
 	if err := r.applyNetworkTransaction(ctx, result, r.executor); err != nil {
 		phase := networkApplyVerifyPhase(err)
-		summary := r.collectFailureDiagnostics(ctx, transactionID, r.plan, err)
-		recordFailureDiagnosticPersistenceEvent(summary)
-		err = withTunFailureDiagnosticSummary(err, summary)
-		recordE2ETunHookEvent("rollback-started")
-		rollbackErr := r.rollbackNetworkMutation(ctx, transactionID, err, stopCore)
-		if rollbackErr != nil {
-			r.finalizeFailureDiagnostics(ctx, summary, "failed")
-			recordE2ETunHookEvent("diagnostics-finalized-failed")
-			recordE2ETunHookEvent("rollback-failed")
-			return xrayState{}, withTunFailurePhase(phase, transactionID, "failed", errors.Join(err, fmt.Errorf("rollback TUN transaction after %s failure: %w", phase, rollbackErr)))
-		}
-		r.finalizeFailureDiagnostics(ctx, summary, "completed")
-		recordE2ETunHookEvent("diagnostics-finalized-completed")
-		recordE2ETunHookEvent("rollback-completed")
-		return xrayState{}, withTunFailurePhase(phase, transactionID, "completed", withTunRollbackCompleted(err))
+		return xrayState{}, r.rollbackDiagnosedFailure(ctx, transactionID, phase, err, func() error {
+			if rollbackErr := r.rollbackNetworkMutation(ctx, transactionID, err, stopCore); rollbackErr != nil {
+				return fmt.Errorf("rollback TUN transaction after %s failure: %w", phase, rollbackErr)
+			}
+			return nil
+		})
 	}
 
 	// Initial connectivity verification proves the data plane before any
@@ -208,20 +199,12 @@ func (r *fullTunnelTransactionRunner) failBeforePrivacyEnvelope(
 	stopCore tunRollbackChildStopper,
 	cause error,
 ) (xrayState, error) {
-	summary := r.collectFailureDiagnostics(ctx, transactionID, r.plan, cause)
-	recordFailureDiagnosticPersistenceEvent(summary)
-	cause = withTunFailureDiagnosticSummary(cause, summary)
-	recordE2ETunHookEvent("rollback-started")
-	if rollbackErr := r.rollback(ctx, transactionID, r.plan, r.executor, stopCore); rollbackErr != nil {
-		r.finalizeFailureDiagnostics(ctx, summary, "failed")
-		recordE2ETunHookEvent("diagnostics-finalized-failed")
-		recordE2ETunHookEvent("rollback-failed")
-		return xrayState{}, withTunFailurePhase("connectivity-verify", transactionID, "failed", errors.Join(cause, fmt.Errorf("rollback TUN transaction after connectivity verification failure: %w", rollbackErr)))
-	}
-	r.finalizeFailureDiagnostics(ctx, summary, "completed")
-	recordE2ETunHookEvent("diagnostics-finalized-completed")
-	recordE2ETunHookEvent("rollback-completed")
-	return xrayState{}, withTunFailurePhase("connectivity-verify", transactionID, "completed", withTunRollbackCompleted(cause))
+	return xrayState{}, r.rollbackDiagnosedFailure(ctx, transactionID, "connectivity-verify", cause, func() error {
+		if err := r.rollback(ctx, transactionID, r.plan, r.executor, stopCore); err != nil {
+			return fmt.Errorf("rollback TUN transaction after connectivity verification failure: %w", err)
+		}
+		return nil
+	})
 }
 
 func (r *fullTunnelTransactionRunner) failAfterPrivacyEnvelope(
@@ -231,20 +214,40 @@ func (r *fullTunnelTransactionRunner) failAfterPrivacyEnvelope(
 	phase string,
 	cause error,
 ) (xrayState, error) {
-	summary := r.collectFailureDiagnostics(ctx, transactionID, r.plan, cause)
+	return xrayState{}, r.rollbackDiagnosedFailure(ctx, transactionID, phase, cause, func() error {
+		return r.rollbackDataPlaneThenPrivacy(ctx, transactionID, r.plan, stopCore)
+	})
+}
+
+func (r *fullTunnelTransactionRunner) rollbackDiagnosedFailure(
+	ctx context.Context,
+	transactionID, phase string,
+	cause error,
+	rollback func() error,
+) error {
+	// Preserve the verification pass separately from its typed subphase.
+	diagnosticCause := withTunFailurePhase(phase, transactionID, "pending", cause)
+	summary := r.collectFailureDiagnostics(ctx, transactionID, r.plan, diagnosticCause)
 	recordFailureDiagnosticPersistenceEvent(summary)
-	cause = withTunFailureDiagnosticSummary(cause, summary)
 	recordE2ETunHookEvent("rollback-started")
-	if cleanupErr := r.rollbackDataPlaneThenPrivacy(ctx, transactionID, r.plan, stopCore); cleanupErr != nil {
-		r.finalizeFailureDiagnostics(ctx, summary, "failed")
-		recordE2ETunHookEvent("diagnostics-finalized-failed")
-		recordE2ETunHookEvent("rollback-failed")
-		return xrayState{}, withTunFailurePhase(phase, transactionID, "failed", errors.Join(cause, cleanupErr))
+	rollbackErr := rollback()
+	status := "completed"
+	if rollbackErr != nil {
+		status = "failed"
 	}
-	r.finalizeFailureDiagnostics(ctx, summary, "completed")
-	recordE2ETunHookEvent("diagnostics-finalized-completed")
-	recordE2ETunHookEvent("rollback-completed")
-	return xrayState{}, withTunFailurePhase(phase, transactionID, "completed", withTunRollbackCompleted(cause))
+	summary = r.finalizeFailureDiagnostics(ctx, summary, status)
+	if summary.Persisted {
+		recordE2ETunHookEvent("diagnostics-finalized-" + status)
+	} else {
+		recordE2ETunHookEvent("diagnostics-not-finalized")
+	}
+	recordE2ETunHookEvent("rollback-" + status)
+
+	cause = withTunFailureDiagnosticSummary(cause, summary)
+	if rollbackErr != nil {
+		return withTunFailurePhase(phase, transactionID, status, errors.Join(cause, rollbackErr))
+	}
+	return withTunFailurePhase(phase, transactionID, status, withTunRollbackCompleted(cause))
 }
 
 // rollbackDataPlaneThenPrivacy is deliberately asymmetric: an incomplete
@@ -362,7 +365,9 @@ func (r *fullTunnelTransactionRunner) setDefaults() {
 		}
 	}
 	if r.finalizeFailureDiagnostics == nil {
-		r.finalizeFailureDiagnostics = func(context.Context, tunFailureDiagnosticSummary, string) {}
+		r.finalizeFailureDiagnostics = func(_ context.Context, summary tunFailureDiagnosticSummary, _ string) tunFailureDiagnosticSummary {
+			return summary
+		}
 	}
 	if r.commitActiveState == nil {
 		r.commitActiveState = func(store txstate.TransactionStore, transactionID string, _ fullTunnelCoreHandle, _ xrayState) error {

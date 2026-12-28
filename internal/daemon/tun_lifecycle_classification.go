@@ -15,19 +15,30 @@ func appendTunLifecycleFailureProbe(report tundiag.Report, phase string, cause e
 		classification = tundiag.ClassInternalDiagnosticError
 	}
 	id := "lifecycle-failure"
+	var stage tunFailurePhaseError
+	if errors.As(cause, &stage) {
+		phase = stage.phase
+	}
 	if trimmed := strings.TrimSpace(phase); trimmed != "" {
 		id += "-" + trimmed
 	}
 	if _, exists := report.Probe(id); exists {
 		return report
 	}
-	report.Probes = append(report.Probes, tundiag.ProbeResult{
+	probe := tundiag.ProbeResult{
 		ID:             id,
 		Layer:          tundiag.LayerSession,
 		Status:         tundiag.ProbeFail,
 		Classification: classification,
 		Error:          "TUN lifecycle failed before commit",
-	})
+	}
+	if scoped, elapsed, measured := tunScopedQueryFailureEvidence(cause); scoped != "" {
+		probe.FailurePhase = tundiag.FailurePhase(scoped)
+		if measured {
+			probe.DurationMS = elapsed.Milliseconds()
+		}
+	}
+	report.Probes = append(report.Probes, probe)
 	return report
 }
 

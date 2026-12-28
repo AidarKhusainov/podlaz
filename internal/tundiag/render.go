@@ -30,6 +30,16 @@ func RenderHuman(report Report, verbose bool) string {
 	if report.FailurePhase != "" {
 		fmt.Fprintf(&b, "  Failure phase %s\n", report.FailurePhase)
 	}
+	if cause, ok := report.LifecycleFailure(); ok {
+		fmt.Fprintf(&b, "  Failure cause %s\n", cause.Classification)
+		if cause.FailurePhase != "" {
+			fmt.Fprintf(&b, "  Scoped DNS    %s", cause.FailurePhase)
+			if cause.DurationMS > 0 {
+				fmt.Fprintf(&b, " (%d ms)", cause.DurationMS)
+			}
+			b.WriteByte('\n')
+		}
+	}
 	if report.RollbackStatus != "" {
 		fmt.Fprintf(&b, "  Rollback      %s\n", report.RollbackStatus)
 	}
@@ -48,8 +58,17 @@ func RenderHuman(report Report, verbose bool) string {
 	if verbose {
 		renderVerboseNetwork(&b, report.Network)
 	}
-	if report.Historical {
-		b.WriteString("  Report        saved result; live re-probing unavailable\n")
+	persistence, found := report.Probe("report-persistence")
+	switch {
+	case found && persistence.Status == ProbeFail:
+		b.WriteString("  Report        could not save this diagnostic result\n")
+	case report.Historical:
+		b.WriteString("  Report        earlier saved result (current attempt unconfirmed)\n")
+	case report.FailurePhase != "" && report.ReportPath != "":
+		b.WriteString("  Report        latest failed TUN attempt\n")
+	}
+	if !report.GeneratedAt.IsZero() {
+		fmt.Fprintf(&b, "  Captured      %s\n", report.GeneratedAt.UTC().Format("2006-01-02 15:04:05.000 UTC"))
 	}
 	b.WriteString("\nChecks\n")
 	for _, probe := range report.Probes {

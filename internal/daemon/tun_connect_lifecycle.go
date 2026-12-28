@@ -30,6 +30,12 @@ type tunCoreRuntimePlan struct {
 }
 
 func (m *XrayManager) connectTun(ctx context.Context, req api.ConnectRequest) (response api.LifecycleResponse, retErr error) {
+	// Even an admission that fails before collecting diagnostics supersedes
+	// attribution to the previous attempt. Retain the saved evidence as history.
+	m.diagnosticMu.Lock()
+	m.latestTunFailure = nil
+	m.diagnosticMu.Unlock()
+
 	p := profileFromSnapshot(req.Profile)
 	if err := profile.Validate(p); err != nil {
 		return api.LifecycleResponse{}, withTunFailurePhase("preflight", "", "not-started", err)
@@ -249,12 +255,8 @@ func (m *XrayManager) connectTun(ctx context.Context, req api.ConnectRequest) (r
 		stopCore: func(core fullTunnelCoreHandle) error {
 			return m.stopStartedCoreForTransaction(core.cmd, core.done)
 		},
-		collectFailureDiagnostics: func(ctx context.Context, transactionID string, plan planner.TunPlan, cause error) tunFailureDiagnosticSummary {
-			return m.collectTunFailureDiagnostics(ctx, transactionID, plan, cause)
-		},
-		finalizeFailureDiagnostics: func(ctx context.Context, summary tunFailureDiagnosticSummary, status string) {
-			m.finalizeTunFailureDiagnosticRollback(ctx, summary, status)
-		},
+		collectFailureDiagnostics:  m.collectTunFailureDiagnostics,
+		finalizeFailureDiagnostics: m.finalizeTunFailureDiagnosticRollback,
 		commitActiveState: func(store txstate.TransactionStore, transactionID string, core fullTunnelCoreHandle, active xrayState) error {
 			m.mu.Lock()
 			defer m.mu.Unlock()

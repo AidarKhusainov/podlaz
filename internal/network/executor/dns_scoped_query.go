@@ -45,8 +45,9 @@ const (
 )
 
 type resolvedScopedQueryCauseError struct {
-	cause string
-	err   error
+	cause   string
+	elapsed *time.Duration
+	err     error
 }
 
 func (e resolvedScopedQueryCauseError) Error() string { return e.err.Error() }
@@ -77,12 +78,19 @@ func ResolvedScopedQueryFailureCause(err error) string {
 	return ""
 }
 
-func resolvedScopedQueryFailure(cause string, err error) error {
-	return resolvedScopedQueryCauseError{cause: cause, err: err}
+// ResolvedScopedQueryElapsed reports the original lookup duration, excluding
+// link verification, supplemental probes and rollback. A sub-millisecond
+// measurement is different from failing before a query was attempted.
+func ResolvedScopedQueryElapsed(err error) (time.Duration, bool) {
+	var classified resolvedScopedQueryCauseError
+	if !errors.As(err, &classified) || classified.elapsed == nil {
+		return 0, false
+	}
+	return *classified.elapsed, true
 }
 
-// observeCommand applies its own command deadline (5s), independently of the
-// caller's connectivity probe deadline. commandError.Unwrap exposes the
+// The command has its own deadline in addition to the caller's connectivity
+// probe deadline. commandError.Unwrap exposes the
 // subprocess error, not its contextErr; inspect that bounded evidence without
 // changing error semantics for other command consumers.
 func resolvedScopedCommandTimedOut(err error) bool {
@@ -107,19 +115,29 @@ type ResolvedScopedQueryVerifier struct {
 }
 
 func (e ResolvedScopedQueryVerifier) Query(ctx context.Context, link string, linkIndex int, name string) ([]string, error) {
+	var duration time.Duration
+	return e.query(ctx, link, linkIndex, name, &duration)
+}
+
+func (e ResolvedScopedQueryVerifier) query(ctx context.Context, link string, linkIndex int, name string, duration *time.Duration) ([]string, error) {
 	link = strings.TrimSpace(link)
 	name = strings.TrimSpace(name)
 	if link == "" {
-		return nil, resolvedScopedQueryFailure(ResolvedScopedCauseInvalidInput, fmt.Errorf("%w: missing target link", ErrResolvedLinkQueryFailure))
+		return nil, resolvedScopedQueryCauseError{cause: ResolvedScopedCauseInvalidInput, err: fmt.Errorf("%w: missing target link", ErrResolvedLinkQueryFailure)}
 	}
 	if linkIndex <= 0 {
-		return nil, resolvedScopedQueryFailure(ResolvedScopedCauseInvalidInput, fmt.Errorf("%w: missing target link index", ErrResolvedLinkQueryFailure))
+		return nil, resolvedScopedQueryCauseError{cause: ResolvedScopedCauseInvalidInput, err: fmt.Errorf("%w: missing target link index", ErrResolvedLinkQueryFailure)}
 	}
 	if name == "" {
-		return nil, resolvedScopedQueryFailure(ResolvedScopedCauseInvalidInput, fmt.Errorf("%w: missing query name", ErrResolvedLinkQueryFailure))
+		return nil, resolvedScopedQueryCauseError{cause: ResolvedScopedCauseInvalidInput, err: fmt.Errorf("%w: missing query name", ErrResolvedLinkQueryFailure)}
 	}
 
+	start := time.Now()
 	result, err := observeCommandWithTimeout(ctx, resolvedScopedQueryCommandTimeout, e.Runner, "resolvectl", "--cache=no", "--interface="+strconv.Itoa(linkIndex), "-4", "query", name)
+	*duration = time.Since(start)
+	failure := func(cause string, err error) error {
+		return resolvedScopedQueryCauseError{cause: cause, elapsed: duration, err: err}
+	}
 	if err != nil {
 		cause := ResolvedScopedCauseCommandFailure
 		var unavailable *exec.Error
@@ -129,7 +147,7 @@ func (e ResolvedScopedQueryVerifier) Query(ctx context.Context, link string, lin
 		case errors.As(err, &unavailable):
 			cause = ResolvedScopedCauseCommandUnavailable
 		}
-		return nil, resolvedScopedQueryFailure(cause, fmt.Errorf("%w: query %s through %s: %w", ErrResolvedLinkQueryFailure, name, link, err))
+		return nil, failure(cause, fmt.Errorf("%w: query %s through %s: %w", ErrResolvedLinkQueryFailure, name, link, err))
 	}
 	rawStdout := result.RawStdout
 	if rawStdout == "" {
@@ -140,10 +158,10 @@ func (e ResolvedScopedQueryVerifier) Query(ctx context.Context, link string, lin
 		rawStderr = result.Stderr
 	}
 	if len(rawStdout) > maxResolvedScopedQueryOutput || len(rawStderr) > maxResolvedScopedQueryOutput {
-		return nil, resolvedScopedQueryFailure(ResolvedScopedCauseOutputTooLarge, fmt.Errorf("%w: resolvectl output exceeds %d bytes", ErrResolvedLinkQueryFailure, maxResolvedScopedQueryOutput))
+		return nil, failure(ResolvedScopedCauseOutputTooLarge, fmt.Errorf("%w: resolvectl output exceeds %d bytes", ErrResolvedLinkQueryFailure, maxResolvedScopedQueryOutput))
 	}
 	if strings.TrimSpace(rawStderr) != "" {
-		return nil, resolvedScopedQueryFailure(ResolvedScopedCauseUnexpectedStderr, fmt.Errorf("%w: resolvectl wrote unexpected stderr", ErrResolvedLinkQueryFailure))
+		return nil, failure(ResolvedScopedCauseUnexpectedStderr, fmt.Errorf("%w: resolvectl wrote unexpected stderr", ErrResolvedLinkQueryFailure))
 	}
 	addresses, err := parseResolvedScopedIPv4Answers(rawStdout, link)
 	if err != nil {
@@ -151,7 +169,7 @@ func (e ResolvedScopedQueryVerifier) Query(ctx context.Context, link string, lin
 		if errors.Is(err, errResolvedScopedNoIPv4) {
 			cause = ResolvedScopedCauseNoIPv4
 		}
-		return nil, resolvedScopedQueryFailure(cause, fmt.Errorf("%w: %w", ErrResolvedLinkQueryFailure, err))
+		return nil, failure(cause, fmt.Errorf("%w: %w", ErrResolvedLinkQueryFailure, err))
 	}
 	return addresses, nil
 }
@@ -166,12 +184,23 @@ func (e TunDNSReadinessVerifier) VerifyScoped(ctx context.Context, plan planner.
 	if err := (IPTunAddressExecutor{Runner: e.Runner}).Verify(ctx, plan); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrResolvedLinkNotReady, err)
 	}
-	addresses, err := (ResolvedScopedQueryVerifier{Runner: e.Runner}).Query(ctx, plan.Interface, plan.LinkIndex, name)
+	var duration time.Duration
+	addresses, err := (ResolvedScopedQueryVerifier{Runner: e.Runner}).query(ctx, plan.Interface, plan.LinkIndex, name, &duration)
 	if err != nil {
 		return nil, err
 	}
 	if err := (IPTunAddressExecutor{Runner: e.Runner}).Verify(ctx, plan); err != nil {
-		return nil, resolvedScopedQueryFailure(ResolvedScopedCauseIdentityChanged, fmt.Errorf("%w: TUN link identity changed during scoped query: %w", ErrResolvedLinkQueryFailure, err))
+		// Missing evidence is not evidence that the kernel replaced the TUN.
+		// Keep the durable replay cause unset for an inconclusive inspection.
+		cause := ""
+		if errors.Is(err, ErrTunLinkIdentityMismatch) {
+			cause = ResolvedScopedCauseIdentityChanged
+		}
+		return nil, resolvedScopedQueryCauseError{
+			cause:   cause,
+			elapsed: &duration,
+			err:     fmt.Errorf("%w: revalidate TUN after scoped query: %w", ErrResolvedLinkQueryFailure, err),
+		}
 	}
 	return addresses, nil
 }

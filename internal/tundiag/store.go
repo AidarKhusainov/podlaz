@@ -38,6 +38,55 @@ func (s Store) Save(report Report) (savedPath string, saveErr error) {
 	diagnosticStoreMu.Lock()
 	defer diagnosticStoreMu.Unlock()
 
+	return s.saveLocked(report, nil)
+}
+
+// Revision identifies a particular atomic replacement without publishing a
+// transaction identifier or relying on the wall clock for attempt identity.
+type Revision struct {
+	file os.FileInfo
+}
+
+func (s Store) SavePending(report Report) (*Revision, error) {
+	diagnosticStoreMu.Lock()
+	defer diagnosticStoreMu.Unlock()
+
+	report.RollbackStatus = "pending"
+	return s.saveRevisionLocked(report)
+}
+
+// FinalizeRollback returns no revision when another save already replaced
+// this attempt. Compare and replace under the same lock as ordinary saves.
+func (s Store) FinalizeRollback(pending *Revision, status string) (*Revision, error) {
+	diagnosticStoreMu.Lock()
+	defer diagnosticStoreMu.Unlock()
+
+	if pending == nil {
+		return nil, nil
+	}
+	report, _, err := s.loadLocked(pending)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if report.Historical || report.RollbackStatus != "pending" {
+		return nil, nil
+	}
+	report.RollbackStatus = status
+	return s.saveRevisionLocked(report)
+}
+
+func (s Store) saveRevisionLocked(report Report) (*Revision, error) {
+	var revision Revision
+	if _, err := s.saveLocked(report, &revision); err != nil {
+		return nil, err
+	}
+	return &revision, nil
+}
+
+func (s Store) saveLocked(report Report, revision *Revision) (savedPath string, saveErr error) {
 	path := s.Path()
 	defer func() {
 		if saveErr == nil {
@@ -90,6 +139,13 @@ func (s Store) Save(report Report) (savedPath string, saveErr error) {
 		_ = tmp.Close()
 		return "", fmt.Errorf("sync diagnostic temp file: %w", err)
 	}
+	if revision != nil {
+		revision.file, err = tmp.Stat()
+		if err != nil {
+			_ = tmp.Close()
+			return "", fmt.Errorf("identify saved diagnostic report: %w", err)
+		}
+	}
 	if err := tmp.Close(); err != nil {
 		return "", fmt.Errorf("close diagnostic temp file: %w", err)
 	}
@@ -104,9 +160,18 @@ func (s Store) Save(report Report) (savedPath string, saveErr error) {
 }
 
 func (s Store) Load() (Report, string, error) {
+	return s.LoadCurrent(nil)
+}
+
+// LoadCurrent treats any unconfirmed report as historical, including after
+// daemon restart when the in-memory revision is no longer available.
+func (s Store) LoadCurrent(current *Revision) (Report, string, error) {
 	diagnosticStoreMu.RLock()
 	defer diagnosticStoreMu.RUnlock()
+	return s.loadLocked(current)
+}
 
+func (s Store) loadLocked(current *Revision) (Report, string, error) {
 	path := s.Path()
 	file, err := os.Open(path)
 	if err != nil {
@@ -135,6 +200,13 @@ func (s Store) Load() (Report, string, error) {
 	}
 	report.ReportPath = path
 	report.Historical = true
+	if current != nil && current.file != nil {
+		info, err := file.Stat()
+		if err != nil {
+			return Report{}, path, fmt.Errorf("identify TUN diagnostic report: %w", err)
+		}
+		report.Historical = !os.SameFile(info, current.file) || info.Size() != current.file.Size() || !info.ModTime().Equal(current.file.ModTime())
+	}
 	return Finalize(report), path, nil
 }
 

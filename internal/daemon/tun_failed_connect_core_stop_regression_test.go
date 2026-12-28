@@ -39,8 +39,9 @@ func TestFailedConnectPreservesOwnershipWhenSupervisedCoreStopFails(t *testing.T
 		return forceStopErr
 	}
 	var finalized []string
-	runner.finalizeFailureDiagnostics = func(_ context.Context, _ tunFailureDiagnosticSummary, status string) {
+	runner.finalizeFailureDiagnostics = func(_ context.Context, summary tunFailureDiagnosticSummary, status string) tunFailureDiagnosticSummary {
 		finalized = append(finalized, status)
+		return summary
 	}
 
 	_, err := runner.run(context.Background())

@@ -220,6 +220,21 @@ func defaultResolveTunDNSNameScoped(ctx context.Context, address planner.TunAddr
 	return (netexecutor.TunDNSReadinessVerifier{Runner: netexecutor.OSRunner{}}).VerifyScoped(ctx, address, name)
 }
 
+// Restrict this lookup to the original verification error. A rollback or
+// supplementary diagnostic can have unrelated command and resolver errors.
+func tunScopedQueryFailureEvidence(err error) (cause string, elapsed time.Duration, measured bool) {
+	var verification *TunVerificationError
+	if !errors.As(err, &verification) || verification == nil || verification.Phase != "resolved-link-query" {
+		return "", 0, false
+	}
+	cause = netexecutor.ResolvedScopedQueryFailureCause(verification)
+	elapsed, measured = netexecutor.ResolvedScopedQueryElapsed(verification)
+	if measured && cause == "" && errors.Is(verification, netexecutor.ErrTunAddressVerify) {
+		cause = "post-query-verification-failed"
+	}
+	return cause, elapsed, measured
+}
+
 func defaultResolveTunDNSName(ctx context.Context, name string) ([]string, error) {
 	ips, err := net.DefaultResolver.LookupIPAddr(ctx, name)
 	if err != nil {
