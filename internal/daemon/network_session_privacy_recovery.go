@@ -222,7 +222,10 @@ func networkSessionBootstrapServer(store networkSessionStateStore, profileID str
 	if err != nil {
 		return "", false, fmt.Errorf("load Network Session bootstrap authority: %w", err)
 	}
-	if !exists || state.Intent != networkSessionIntentResume || state.Protection == nil {
+	// During replacement the request already names the candidate, but the
+	// protection can still describe the source or a sorted union of both.
+	// Neither identifies the candidate's endpoint.
+	if !exists || state.Intent != networkSessionIntentResume || state.Protection == nil || state.Replacement != nil {
 		return "", false, nil
 	}
 	if strings.TrimSpace(profileID) == "" || state.Request.Mode != planner.ModeTun || state.Request.Profile.ID != profileID {
@@ -237,8 +240,6 @@ func networkSessionBootstrapServer(store networkSessionStateStore, profileID str
 	if state.Protection.CompositionVersion == privacyEnvelopeMarkedCompositionVersion {
 		return "", false, nil
 	}
-	if len(state.Protection.BootstrapIPv4) == 0 {
-		return "", false, errors.New("Network Session privacy authority has no bootstrap IPv4 endpoint")
-	}
-	return state.Protection.BootstrapIPv4[0], true, nil
+	endpoint, err := protectedBootstrapIPv4(*state.Protection, state.Request.Profile.Server)
+	return endpoint, err == nil, err
 }
