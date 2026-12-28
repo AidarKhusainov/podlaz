@@ -30,6 +30,12 @@ type tunCoreRuntimePlan struct {
 }
 
 func (m *XrayManager) connectTun(ctx context.Context, req api.ConnectRequest) (response api.LifecycleResponse, retErr error) {
+	// Even an admission that fails before collecting diagnostics supersedes
+	// attribution to the previous attempt. Retain the saved evidence as history.
+	m.diagnosticMu.Lock()
+	m.latestTunFailure = nil
+	m.diagnosticMu.Unlock()
+
 	p := profileFromSnapshot(req.Profile)
 	if err := profile.Validate(p); err != nil {
 		return api.LifecycleResponse{}, withTunFailurePhase("preflight", "", "not-started", err)
@@ -68,7 +74,18 @@ func (m *XrayManager) connectTun(ctx context.Context, req api.ConnectRequest) (r
 		return api.LifecycleResponse{}, withTunFailurePhase("handoff", "", "not-started", errConnectionAlreadyActive)
 	}
 
+	sessionStore := newNetworkSessionStateStore(runtimeDir, nil)
+	replacementSource, protectedReplacement, err := m.loadProtectedTunReplacementForRequest(sessionStore, req)
+	if err != nil {
+		return api.LifecycleResponse{}, withTunFailurePhase("handoff", "", "not-started", err)
+	}
 	snapshotOpts := netsnapshot.Options{Server: p.Server}
+	if protectedReplacement {
+		snapshotOpts.Server, err = protectedReplacementBootstrap(ctx, replacementSource, req, netexecutor.OSRunner{})
+		if err != nil {
+			return api.LifecycleResponse{}, withTunFailurePhase("server-bypass", "", "not-started", err)
+		}
+	}
 	snapshot := m.collectTunResourceSnapshot(ctx, snapshotOpts)
 	// A proven competing ~. owner blocks immediately. Missing/unsupported
 	// resolved remains subject to the existing, more specific DNS planner
@@ -88,8 +105,12 @@ func (m *XrayManager) connectTun(ctx context.Context, req api.ConnectRequest) (r
 	}
 	preHandoffPlan = xrayOwnedTunPlan(preHandoffPlan)
 	if preHandoffPlan.EgressMark == 0 {
-		if _, err := requireTunRuntimeServerBypass(preHandoffPlan); err != nil {
+		server, err := requireTunRuntimeServerBypass(preHandoffPlan)
+		if err != nil {
 			return api.LifecycleResponse{}, withTunFailurePhase("server-bypass", "", "not-started", err)
+		}
+		if protectedReplacement && server != snapshotOpts.Server {
+			return api.LifecycleResponse{}, withTunFailurePhase("server-bypass", "", "not-started", errors.New("preflight route does not match the replacement server"))
 		}
 	}
 	if err := requireTunPlanMutationFreePreflight(preHandoffPlan); err != nil {
@@ -106,11 +127,6 @@ func (m *XrayManager) connectTun(ctx context.Context, req api.ConnectRequest) (r
 		return api.LifecycleResponse{}, withTunFailurePhase("core-config-preflight", "", "not-started", err)
 	}
 
-	sessionStore := newNetworkSessionStateStore(runtimeDir, nil)
-	replacementSource, protectedReplacement, err := m.loadProtectedTunReplacementForRequest(sessionStore, req)
-	if err != nil {
-		return api.LifecycleResponse{}, withTunFailurePhase("handoff", "", "not-started", err)
-	}
 	if !protectedReplacement {
 		if err := m.preflightActiveReplacementSessionOwnership(ctx, preHandoffPlan.Snapshot, req.Handoff); err != nil {
 			return api.LifecycleResponse{}, withTunFailurePhase("handoff", "", "not-started", err)
@@ -198,6 +214,9 @@ func (m *XrayManager) connectTun(ctx context.Context, req api.ConnectRequest) (r
 		return api.LifecycleResponse{}, withTunFailurePhase("preflight", "", "not-started", err)
 	}
 	plan = xrayOwnedTunPlan(plan)
+	if protectedReplacement && plan.EgressMark == 0 && (tunRuntimeServerAddress(plan) != snapshotOpts.Server || plan.ServerBypass.Interface == plan.TunDevice.Name) {
+		return api.LifecycleResponse{}, withTunFailurePhase("server-bypass", "", "not-started", errors.New("replacement server has no matching bootstrap route outside the tunnel"))
+	}
 	if err := requireTunPlanMutationFreePreflight(plan); err != nil {
 		return api.LifecycleResponse{}, withTunFailurePhase("preflight", "", "not-started", err)
 	}
@@ -249,12 +268,8 @@ func (m *XrayManager) connectTun(ctx context.Context, req api.ConnectRequest) (r
 		stopCore: func(core fullTunnelCoreHandle) error {
 			return m.stopStartedCoreForTransaction(core.cmd, core.done)
 		},
-		collectFailureDiagnostics: func(ctx context.Context, transactionID string, plan planner.TunPlan, cause error) tunFailureDiagnosticSummary {
-			return m.collectTunFailureDiagnostics(ctx, transactionID, plan, cause)
-		},
-		finalizeFailureDiagnostics: func(ctx context.Context, summary tunFailureDiagnosticSummary, status string) {
-			m.finalizeTunFailureDiagnosticRollback(ctx, summary, status)
-		},
+		collectFailureDiagnostics:  m.collectTunFailureDiagnostics,
+		finalizeFailureDiagnostics: m.finalizeTunFailureDiagnosticRollback,
 		commitActiveState: func(store txstate.TransactionStore, transactionID string, core fullTunnelCoreHandle, active xrayState) error {
 			m.mu.Lock()
 			defer m.mu.Unlock()

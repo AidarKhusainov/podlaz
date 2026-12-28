@@ -30,7 +30,7 @@ func TestProbeTunDiagnosticOwnershipRejectsMissingActiveTun(t *testing.T) {
 
 func TestProbeTunDNSRoutingRejectsDuplicateResolvedLinkRecords(t *testing.T) {
 	plan := planner.TunPlan{DNS: planner.TunDNSPlan{TargetLink: netsnapshot.DefaultTunName, Servers: []string{"1.1.1.1"}}}
-	snapshot := netsnapshot.Snapshot{DNS: netsnapshot.DNS{ResolvedLinks: []netsnapshot.ResolvedLink{
+	snapshot := netsnapshot.Snapshot{DNS: netsnapshot.DNS{Resolved: netsnapshot.Finding{Status: netsnapshot.StatusDetected}, ResolvedLinks: []netsnapshot.ResolvedLink{
 		{Name: netsnapshot.DefaultTunName, DNSServers: []string{"1.1.1.1"}, DNSDomains: []string{"~."}, Protocols: []string{"+DefaultRoute"}},
 		{Name: netsnapshot.DefaultTunName, DNSServers: []string{"1.1.1.1"}, DNSDomains: []string{"~."}, Protocols: []string{"+DefaultRoute"}},
 	}}}
@@ -52,7 +52,7 @@ func TestProbeTunDNSRoutingRejectsDNSServerOutsideTun(t *testing.T) {
 	t.Cleanup(func() { tunDiagnosticCommandRunner = original })
 
 	plan := planner.TunPlan{DNS: planner.TunDNSPlan{TargetLink: netsnapshot.DefaultTunName, Servers: []string{"1.1.1.1"}}}
-	snapshot := netsnapshot.Snapshot{DNS: netsnapshot.DNS{ResolvedLinks: []netsnapshot.ResolvedLink{{
+	snapshot := netsnapshot.Snapshot{DNS: netsnapshot.DNS{Resolved: netsnapshot.Finding{Status: netsnapshot.StatusDetected}, ResolvedLinks: []netsnapshot.ResolvedLink{{
 		Name: netsnapshot.DefaultTunName, DNSServers: []string{"1.1.1.1"}, DNSDomains: []string{"~."}, Protocols: []string{"+DefaultRoute"},
 	}}}}
 	result := probeTunDNSRouting(context.Background(), plan, snapshot)

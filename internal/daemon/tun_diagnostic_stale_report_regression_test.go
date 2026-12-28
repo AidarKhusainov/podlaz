@@ -28,8 +28,8 @@ func TestPersistTunDiagnosticReportFailureClearsPreviousReport(t *testing.T) {
 		}
 	}
 
-	manager := &XrayManager{RuntimeDir: runtimeDir}
-	report, persisted := manager.persistTunDiagnosticReport(tundiag.Report{Probes: probes})
+	manager := &XrayManager{RuntimeDir: runtimeDir, state: productionTunDiagnosticInput().state}
+	report, persisted := manager.persistTunDiagnosticReport(tundiag.Report{Probes: probes}, manager.state.TransactionID)
 	if persisted || report.ReportPath != "" {
 		t.Fatalf("failed persistence advertised a report: persisted=%t path=%q", persisted, report.ReportPath)
 	}

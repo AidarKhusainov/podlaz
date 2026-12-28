@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/AidarKhusainov/podlaz/internal/api"
@@ -81,6 +82,42 @@ func registerLifecycleHandlers(mux *http.ServeMux, lifecycle lifecycleService, a
 }
 
 func logConnectFailure(req api.ConnectRequest, err error) {
+	// A restore can itself fail verification. Looking up individual fields on
+	// the joined error can mix two attempts in a single apparent failure.
+	candidate := err
+	restoreOutcome := "none"
+	var restoreErr error
+	var failed protectedPreviousGenerationRestoreError
+	var replaced replacementCandidateError
+	var blocked protectedReplacementCleanupError
+	switch {
+	case errors.As(err, &failed):
+		candidate, restoreErr = failed.candidate, failed.restore
+		restoreOutcome = "failed"
+	case errors.As(err, &replaced):
+		restoreOutcome = "stopped"
+		if replaced.restored {
+			restoreOutcome = "completed"
+		}
+	case errors.As(err, &blocked):
+		restoreOutcome = "blocked"
+	}
+
+	var fields strings.Builder
+	fmt.Fprintf(&fields, "podlazd: connect request failed mode=%s", safeLogField(req.Mode))
+	restoreReport := tunFailureDiagnosticStatus(restoreErr)
+	writeConnectFailureFields(&fields, "", candidate, restoreReport == "saved" || restoreReport == "write-failed")
+	fmt.Fprintf(&fields, " previous_restore=%s", restoreOutcome)
+	if restoreErr != nil {
+		writeConnectFailureFields(&fields, "restore_", restoreErr, false)
+	}
+	log.Print(fields.String())
+}
+
+func writeConnectFailureFields(fields *strings.Builder, prefix string, err error, reportReplaced bool) {
+	write := func(name, value string) {
+		fmt.Fprintf(fields, " %s%s=%s", prefix, name, safeLogField(value))
+	}
 	phase, transactionID, rollbackStatus := tunFailureLogFields(err)
 	classification := "error"
 	var dnsOwnership *netexecutor.DefaultDNSOwnershipError
@@ -99,7 +136,35 @@ func logConnectFailure(req api.ConnectRequest, err error) {
 		classification = "verification-failed"
 	}
 	tunPrimaryClassification, tunReportLocation := tunFailureDiagnosticLogFields(err)
-	log.Printf("podlazd: connect request failed mode=%s phase=%s transaction_id=%s rollback_status=%s classification=%s tun_primary_classification=%s tun_report_location=%s", safeLogField(req.Mode), safeLogField(phase), safeLogField(transactionID), safeLogField(rollbackStatus), safeLogField(classification), safeLogField(tunPrimaryClassification), safeLogField(tunReportLocation))
+	reportStatus := tunFailureDiagnosticStatus(err)
+	if reportReplaced && reportStatus == "saved" {
+		reportStatus, tunReportLocation = "superseded", ""
+	}
+	write("phase", phase)
+	write("transaction_id", transactionID)
+	write("rollback_status", rollbackStatus)
+	write("classification", classification)
+	write("tun_primary_classification", tunPrimaryClassification)
+	write("tun_report_location", tunReportLocation)
+	write("tun_report_status", reportStatus)
+
+	var outer tunFailurePhaseError
+	var pass, elapsed string
+	if errors.As(err, &outer) {
+		switch outer.phase {
+		case "connectivity-verify":
+			pass = "initial"
+		case "privacy-connectivity-verify":
+			pass = "protected"
+		}
+	}
+	cause, duration, measured := tunScopedQueryFailureEvidence(err)
+	if measured {
+		elapsed = strconv.FormatInt(duration.Milliseconds(), 10)
+	}
+	write("connectivity_pass", pass)
+	write("dns_query_cause", cause)
+	write("dns_query_elapsed_ms", elapsed)
 }
 
 func safeLogField(value string) string {

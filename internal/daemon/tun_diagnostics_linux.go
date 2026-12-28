@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 
+	netexecutor "github.com/AidarKhusainov/podlaz/internal/network/executor"
 	"github.com/AidarKhusainov/podlaz/internal/network/planner"
 	netsnapshot "github.com/AidarKhusainov/podlaz/internal/network/snapshot"
 	"github.com/AidarKhusainov/podlaz/internal/tundiag"
@@ -52,7 +53,7 @@ func tunDiagnosticAdapters(input tunDiagnosticInput) tundiag.ProbeAdapters {
 		},
 		DoHCloudflare: func(ctx context.Context) tundiag.ProbeResult { return probeTunDoH(ctx, "doh-cloudflare") },
 		DoHGoogle:     func(ctx context.Context) tundiag.ProbeResult { return probeTunDoH(ctx, "doh-google") },
-		IPv6:          func(ctx context.Context) tundiag.ProbeResult { return probeTunIPv6(ctx, input.plan, input.snapshot) },
+		IPv6:          func(ctx context.Context) tundiag.ProbeResult { return probeTunIPv6Path(ctx, client, input) },
 		PMTUCloudflare: func(ctx context.Context) tundiag.ProbeResult {
 			return probeTunHTTPS(ctx, client, "pmtu-cloudflare-16k", tundiag.ClassHTTPSFailure)
 		},
@@ -146,34 +147,19 @@ func probeTunIPv4Route(ctx context.Context, plan planner.TunPlan) tundiag.ProbeR
 }
 
 func probeTunDNSState(plan planner.TunPlan, snapshot netsnapshot.Snapshot) tundiag.ProbeResult {
-	targetLink := emptyAs(plan.DNS.TargetLink, netsnapshot.DefaultTunName)
-	for _, link := range snapshot.DNS.ResolvedLinks {
-		if link.Name != targetLink && tunDiagnosticContains(link.DNSDomains, "~.") {
-			return diagnosticFailure(tundiag.ClassForeignDNSConflict, fmt.Sprintf("foreign resolved link %s owns route-only domain ~.", link.Name))
-		}
-	}
-	for _, link := range snapshot.DNS.ResolvedLinks {
-		if link.Name != targetLink {
-			continue
-		}
-		missing := make([]string, 0, 3)
-		for _, server := range plan.DNS.Servers {
-			if !tunDiagnosticContains(link.DNSServers, server) {
-				missing = append(missing, "DNS server "+server)
+	dns := plan.DNS
+	dns.TargetLink = emptyAs(dns.TargetLink, netsnapshot.DefaultTunName)
+	if err := netexecutor.CheckResolvedDNSSnapshot(snapshot.DNS, dns); err != nil {
+		var ownership *netexecutor.DefaultDNSOwnershipError
+		if errors.As(err, &ownership) {
+			if ownership.Unknown {
+				return diagnosticFailure(tundiag.ClassInternalDiagnosticError, err.Error())
 			}
+			return diagnosticFailure(tundiag.ClassForeignDNSConflict, err.Error())
 		}
-		if !tunDiagnosticContains(link.DNSDomains, "~.") {
-			missing = append(missing, "route-only domain ~.")
-		}
-		if !tunDiagnosticContains(link.Protocols, "+DefaultRoute") {
-			missing = append(missing, "+DefaultRoute")
-		}
-		if len(missing) > 0 {
-			return diagnosticFailure(tundiag.ClassDNSApplyFailure, "resolved link "+targetLink+" is missing "+strings.Join(missing, ", "))
-		}
-		return tundiag.ProbeResult{Status: tundiag.ProbePass, Evidence: tundiag.Evidence{Notes: []string{"resolved link " + targetLink + " owns ~. and the planned DNS servers"}}}
+		return diagnosticFailure(tundiag.ClassDNSApplyFailure, err.Error())
 	}
-	return diagnosticFailure(tundiag.ClassDNSApplyFailure, "systemd-resolved has no link record for "+targetLink)
+	return tundiag.ProbeResult{Status: tundiag.ProbePass}
 }
 
 func probeTunDNSWire(ctx context.Context, client tundiag.NetworkClient, plan planner.TunPlan, tcp bool) tundiag.ProbeResult {
@@ -222,7 +208,11 @@ func probeTunSystemResolver(ctx context.Context, client tundiag.NetworkClient, n
 }
 
 func probeTunNXDomain(ctx context.Context, client tundiag.NetworkClient) tundiag.ProbeResult {
-	addresses, err := client.Resolve(ctx, "podlaz-diagnostic.invalid")
+	target, ok := tundiag.FindTarget("dns-system-nxdomain")
+	if !ok {
+		return diagnosticFailure(tundiag.ClassInternalDiagnosticError, "missing negative DNS target")
+	}
+	addresses, err := client.Resolve(ctx, target.Host)
 	if client.IsNXDomain(err) {
 		return tundiag.ProbeResult{Status: tundiag.ProbePass, Evidence: tundiag.Evidence{Notes: []string{"reserved .invalid name returned NXDOMAIN"}}}
 	}
@@ -289,38 +279,6 @@ func probeTunDoH(ctx context.Context, targetID string) tundiag.ProbeResult {
 		result.Status = tundiag.ProbeFail
 		result.Classification = tundiag.ClassDoHFailure
 		result.Error = fmt.Sprintf("DoH response code=%d addresses=%d", dnsEvidence.ResponseCode, len(dnsEvidence.Addresses))
-		return result
-	}
-	result.Status = tundiag.ProbePass
-	return result
-}
-
-func probeTunIPv6(ctx context.Context, plan planner.TunPlan, snapshot netsnapshot.Snapshot) tundiag.ProbeResult {
-	command, _ := tunDiagnosticCommandRunner(ctx, "ip", "-6", "-brief", "address", "show")
-	evidence := tundiag.IPv6Evidence{
-		State:            string(snapshot.IPv6.Status),
-		DefaultInterface: snapshot.DefaultIPv6.Interface,
-		RouteTable:       snapshot.DefaultIPv6.Raw,
-	}
-	evidence.UplinkAddresses, evidence.TunAddresses = parseTunDiagnosticIPv6Addresses(command.stdout, snapshot.DefaultIPv4.Interface, emptyAs(plan.TunDevice.Name, netsnapshot.DefaultTunName))
-	result := tundiag.ProbeResult{Evidence: tundiag.Evidence{IPv6: &evidence, Commands: []tundiag.CommandEvidence{commandEvidence(command)}}}
-	if snapshot.IPv6.Status != netsnapshot.StatusDetected {
-		result.Status = tundiag.ProbeFail
-		result.Classification = tundiag.ClassIPv6NotPresent
-		result.Error = "host has no detected IPv6 path"
-		return result
-	}
-	if snapshot.DefaultIPv6.Status != netsnapshot.StatusDetected {
-		result.Status = tundiag.ProbeFail
-		result.Classification = tundiag.ClassIPv6Unusable
-		result.Error = "IPv6 is present but no usable default route was detected"
-		return result
-	}
-	tunName := emptyAs(plan.TunDevice.Name, netsnapshot.DefaultTunName)
-	if snapshot.DefaultIPv6.Interface != "" && snapshot.DefaultIPv6.Interface != tunName {
-		result.Status = tundiag.ProbeFail
-		result.Classification = tundiag.ClassIPv6Leak
-		result.Error = "IPv6 default route bypasses " + tunName + " via " + snapshot.DefaultIPv6.Interface
 		return result
 	}
 	result.Status = tundiag.ProbePass
@@ -434,41 +392,8 @@ func tunDiagnosticBootstrapDialer(target tundiag.Target) tundiag.DialContextFunc
 	}
 }
 
-func parseTunDiagnosticIPv6Addresses(output, uplink, tunName string) ([]string, []string) {
-	var uplinkAddresses []string
-	var tunAddresses []string
-	for _, line := range strings.Split(output, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 3 {
-			continue
-		}
-		name := strings.TrimSuffix(fields[0], ":")
-		for _, field := range fields[2:] {
-			if !strings.Contains(field, ":") {
-				continue
-			}
-			if name == uplink {
-				uplinkAddresses = append(uplinkAddresses, field)
-			}
-			if name == tunName {
-				tunAddresses = append(tunAddresses, field)
-			}
-		}
-	}
-	return uplinkAddresses, tunAddresses
-}
-
 func diagnosticFailure(classification tundiag.Classification, message string) tundiag.ProbeResult {
 	return tundiag.ProbeResult{Status: tundiag.ProbeFail, Classification: classification, Error: message}
-}
-
-func tunDiagnosticContains(values []string, want string) bool {
-	for _, value := range values {
-		if strings.EqualFold(strings.TrimSpace(value), want) {
-			return true
-		}
-	}
-	return false
 }
 
 func readInterfaceMTU(name string) int {

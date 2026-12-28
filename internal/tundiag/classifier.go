@@ -2,6 +2,7 @@ package tundiag
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 )
 
@@ -35,16 +36,19 @@ var primaryClassificationPriority = []Classification{
 }
 
 var pmtuSuppressors = map[Classification]struct{}{
-	ClassServerBypassFailure:  {},
-	ClassRouteFailure:         {},
-	ClassPolicyRuleFailure:    {},
-	ClassDNSApplyFailure:      {},
-	ClassForeignDNSConflict:   {},
-	ClassDNSUDPFailure:        {},
-	ClassDNSTCPFailure:        {},
-	ClassDNSResolutionFailure: {},
-	ClassDNSHijackDetected:    {},
-	ClassTLSFailure:           {},
+	ClassServerBypassFailure:      {},
+	ClassRouteFailure:             {},
+	ClassPolicyRuleFailure:        {},
+	ClassDNSApplyFailure:          {},
+	ClassForeignDNSConflict:       {},
+	ClassDNSUDPFailure:            {},
+	ClassDNSTCPFailure:            {},
+	ClassDNSResolutionFailure:     {},
+	ClassDNSHijackDetected:        {},
+	ClassResolvedLinkNotReady:     {},
+	ClassResolvedLinkQueryFailure: {},
+	ClassSystemResolverFailure:    {},
+	ClassTLSFailure:               {},
 }
 
 func Finalize(report Report) Report {
@@ -150,17 +154,32 @@ func applyDerivedClassifications(report Report) (Report, map[string]struct{}) {
 	report = applyHTTPSProviderQuorum(report, providerAdvisory)
 	report = applyDoHProviderQuorum(report, providerAdvisory)
 
+	// Recompute after loading a saved report or adding lifecycle evidence.
+	// An earlier aggregate must not survive a new lower-layer explanation.
+	if containsProbe(report.Probes, "pmtu-corroboration") {
+		report.Probes = slices.DeleteFunc(slices.Clone(report.Probes), func(probe ProbeResult) bool {
+			return probe.ID == "pmtu-corroboration"
+		})
+	}
 	smallHTTPSPass := false
-	pmtuTransportFailures := 0
+	failedHosts := make(map[string]struct{})
 	for _, probe := range report.Probes {
+		if probe.Status == ProbeFail {
+			_, suppressed := pmtuSuppressors[probe.Classification]
+			if suppressed || probe.Layer == LayerDNS || probe.Layer == LayerRoute || probe.Layer == LayerBypass || probe.Layer == LayerTLS {
+				return report, providerAdvisory
+			}
+		}
 		if probe.Layer == LayerHTTPS && probe.Status == ProbePass {
 			smallHTTPSPass = true
 		}
 		if probe.Layer == LayerPMTU && probe.Status == ProbeFail && isPMTUTransportFailure(probe) {
-			pmtuTransportFailures++
+			if target, ok := FindTarget(probe.ID); ok && target.Kind == TargetPMTU && target.Host != "" {
+				failedHosts[target.Host] = struct{}{}
+			}
 		}
 	}
-	if smallHTTPSPass && pmtuTransportFailures >= 2 && !containsProbe(report.Probes, "pmtu-corroboration") {
+	if smallHTTPSPass && len(failedHosts) >= 2 {
 		report.Probes = append(report.Probes, ProbeResult{
 			ID:             "pmtu-corroboration",
 			Layer:          LayerPMTU,

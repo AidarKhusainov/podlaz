@@ -28,9 +28,6 @@ func buildTunDiagnosticAdapters(input tunDiagnosticInput) tundiag.ProbeAdapters 
 	adapters.TCP443 = func(ctx context.Context) tundiag.ProbeResult {
 		return probeTunTCPRoute(ctx, client, input.plan, "www.cloudflare.com", 443)
 	}
-	adapters.IPv6 = func(ctx context.Context) tundiag.ProbeResult {
-		return probeTunIPv6Connectivity(ctx, client, input.plan, input.snapshot)
-	}
 	return adapters
 }
 
@@ -83,42 +80,10 @@ func probeTunDiagnosticOwnership(ctx context.Context, input tunDiagnosticInput) 
 
 func probeTunDNSRouting(ctx context.Context, plan planner.TunPlan, snapshot netsnapshot.Snapshot) tundiag.ProbeResult {
 	targetLink := emptyAs(plan.DNS.TargetLink, netsnapshot.DefaultTunName)
-	matches := make([]netsnapshot.ResolvedLink, 0, 1)
-	for _, link := range snapshot.DNS.ResolvedLinks {
-		if link.Name == targetLink {
-			matches = append(matches, link)
-			continue
-		}
-		if tunDiagnosticContains(link.DNSDomains, "~.") {
-			return diagnosticFailure(tundiag.ClassForeignDNSConflict, fmt.Sprintf("foreign resolved link %s owns route-only domain ~.", link.Name))
-		}
+	result := probeTunDNSState(plan, snapshot)
+	if result.Status != tundiag.ProbePass {
+		return result
 	}
-	if len(matches) == 0 {
-		return diagnosticFailure(tundiag.ClassDNSApplyFailure, "systemd-resolved has no current link record for "+targetLink)
-	}
-	if len(matches) > 1 {
-		return diagnosticFailure(tundiag.ClassDNSApplyFailure, fmt.Sprintf("systemd-resolved has %d duplicate link records for %s", len(matches), targetLink))
-	}
-	link := matches[0]
-	missing := make([]string, 0, 3)
-	for _, server := range plan.DNS.Servers {
-		if !tunDiagnosticContains(link.DNSServers, server) {
-			missing = append(missing, "DNS server "+server)
-		}
-	}
-	if !tunDiagnosticContains(link.DNSDomains, "~.") {
-		missing = append(missing, "route-only domain ~.")
-	}
-	if !tunDiagnosticContains(link.Protocols, "+DefaultRoute") {
-		missing = append(missing, "+DefaultRoute")
-	}
-	if len(missing) > 0 {
-		return diagnosticFailure(tundiag.ClassDNSApplyFailure, "resolved link "+targetLink+" is missing "+strings.Join(missing, ", "))
-	}
-
-	result := tundiag.ProbeResult{Status: tundiag.ProbePass, Evidence: tundiag.Evidence{Notes: []string{
-		"resolved link " + targetLink + " uniquely owns ~. and the planned DNS servers",
-	}}}
 	for _, server := range plan.DNS.Servers {
 		route, command, err := lookupTunRouteForAddress(ctx, server)
 		result.Evidence.Commands = append(result.Evidence.Commands, command)
@@ -198,70 +163,6 @@ func probeTunTCPRoute(ctx context.Context, client tundiag.NetworkClient, plan pl
 		result.Status = tundiag.ProbeFail
 		result.Classification = tundiag.ClassTCP443Failure
 		result.Error = err.Error()
-		return result
-	}
-	result.Status = tundiag.ProbePass
-	return result
-}
-
-func probeTunIPv6Connectivity(ctx context.Context, client tundiag.NetworkClient, plan planner.TunPlan, snapshot netsnapshot.Snapshot) tundiag.ProbeResult {
-	command, _ := tunDiagnosticCommandRunner(ctx, "ip", "-6", "-brief", "address", "show")
-	evidence := tundiag.IPv6Evidence{
-		State:            string(snapshot.IPv6.Status),
-		DefaultInterface: snapshot.DefaultIPv6.Interface,
-		RouteTable:       snapshot.DefaultIPv6.Raw,
-	}
-	tunName := emptyAs(plan.TunDevice.Name, netsnapshot.DefaultTunName)
-	evidence.UplinkAddresses, evidence.TunAddresses = parseTunDiagnosticIPv6Addresses(command.stdout, snapshot.DefaultIPv4.Interface, tunName)
-	result := tundiag.ProbeResult{Evidence: tundiag.Evidence{IPv6: &evidence, Commands: []tundiag.CommandEvidence{commandEvidence(command)}}}
-	if snapshot.IPv6.Status != netsnapshot.StatusDetected {
-		result.Status = tundiag.ProbeFail
-		result.Classification = tundiag.ClassIPv6NotPresent
-		result.Error = "host has no detected IPv6 path"
-		return result
-	}
-	if snapshot.DefaultIPv6.Status != netsnapshot.StatusDetected {
-		result.Status = tundiag.ProbeFail
-		result.Classification = tundiag.ClassIPv6Unusable
-		result.Error = "IPv6 is present but no usable default route was detected"
-		return result
-	}
-	addresses, err := client.Resolve(ctx, "www.cloudflare.com")
-	if err != nil {
-		result.Status = tundiag.ProbeFail
-		result.Classification = tundiag.ClassIPv6Unusable
-		result.Error = "resolve IPv6 diagnostic target: " + err.Error()
-		return result
-	}
-	address := preferredAddress(addresses, true)
-	result.Evidence.ResolvedAddresses = addresses
-	if address == "" {
-		result.Status = tundiag.ProbeFail
-		result.Classification = tundiag.ClassIPv6Unusable
-		result.Error = "diagnostic target returned no IPv6 address"
-		return result
-	}
-	route, routeCommand, err := lookupTunRouteForAddress(ctx, address)
-	result.Evidence.Route = &route
-	result.Evidence.Commands = append(result.Evidence.Commands, routeCommand)
-	if err != nil {
-		result.Status = tundiag.ProbeFail
-		result.Classification = tundiag.ClassIPv6Unusable
-		result.Error = "lookup IPv6 route: " + err.Error()
-		return result
-	}
-	if route.Interface != tunName {
-		result.Status = tundiag.ProbeFail
-		result.Classification = tundiag.ClassIPv6Leak
-		result.Error = "IPv6 route bypasses " + tunName + " via " + route.Interface
-		return result
-	}
-	duration, err := client.TCP(ctx, address, 443)
-	result.DurationMS = duration.Milliseconds()
-	if err != nil {
-		result.Status = tundiag.ProbeFail
-		result.Classification = tundiag.ClassIPv6Unusable
-		result.Error = "IPv6 TCP/443 connect failed: " + err.Error()
 		return result
 	}
 	result.Status = tundiag.ProbePass

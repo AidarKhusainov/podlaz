@@ -2,13 +2,13 @@ package daemon
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net"
 	"sort"
 	"strconv"
 	"strings"
 
+	netexecutor "github.com/AidarKhusainov/podlaz/internal/network/executor"
 	"github.com/AidarKhusainov/podlaz/internal/network/planner"
 	netsnapshot "github.com/AidarKhusainov/podlaz/internal/network/snapshot"
 	"github.com/AidarKhusainov/podlaz/internal/tundiag"
@@ -31,9 +31,6 @@ func buildHardenedTunDiagnosticAdapters(input tunDiagnosticInput) tundiag.ProbeA
 	}
 	adapters.PMTUHetzner = func(ctx context.Context) tundiag.ProbeResult {
 		return probeTunHTTPSEvidence(ctx, client, "pmtu-hetzner-16k", tundiag.ClassHTTPSFailure)
-	}
-	adapters.IPv6 = func(ctx context.Context) tundiag.ProbeResult {
-		return probeTunIPv6Path(ctx, client, input.plan, input.snapshot)
 	}
 	return adapters
 }
@@ -258,7 +255,33 @@ func probeTunHTTPSEvidence(ctx context.Context, client tundiag.NetworkClient, ta
 	return result
 }
 
-func probeTunIPv6Path(ctx context.Context, client tundiag.NetworkClient, plan planner.TunPlan, snapshot netsnapshot.Snapshot) tundiag.ProbeResult {
+// Both supported Privacy Envelope compositions reject unmarked IPv6 TCP
+// outside loopback and the owned TUN. Check the actual nftables composition
+// for this active transaction without invoking any lifecycle transition.
+func (m *XrayManager) directIPv6Blocked(ctx context.Context, transactionID, tunName string) bool {
+	store := newNetworkSessionContinuationStore(m.runtimeDir(), nil)
+	authority, exists, err := inspectCurrentBootNetworkSessionAuthority(store)
+	if err != nil || !exists || authority.state == nil || authority.state.Replacement != nil {
+		return false
+	}
+	state, process := m.activeTunRuntimeIdentity()
+	if state.TransactionID != transactionID || process == nil {
+		return false
+	}
+	source, err := loadProtectedTunReplacementSource(m.runtimeDir(), state, process, *authority.state)
+	if err != nil || source.Kind != protectedTunReplacementActive || source.Protection.TunInterface != tunName {
+		return false
+	}
+	envelope, err := privacyEnvelopePlanFromAuthority(source.Protection)
+	if err != nil || (netexecutor.PrivacyEnvelopeExecutor{}).Verify(ctx, envelope) != nil {
+		return false
+	}
+	current, child := m.activeTunRuntimeIdentity()
+	return current.Connection == "active" && current.TransactionID == transactionID && child != nil && child.PID == process.PID
+}
+
+func probeTunIPv6Path(ctx context.Context, client tundiag.NetworkClient, input tunDiagnosticInput) tundiag.ProbeResult {
+	plan, snapshot := input.plan, input.snapshot
 	addressResult, addressErr := tunDiagnosticCommandRunner(ctx, "ip", "-6", "-brief", "address", "show")
 	ruleResult, ruleErr := tunDiagnosticCommandRunner(ctx, "ip", "-6", "rule", "show")
 	tunName := emptyAs(plan.TunDevice.Name, netsnapshot.DefaultTunName)
@@ -275,18 +298,20 @@ func probeTunIPv6Path(ctx context.Context, client tundiag.NetworkClient, plan pl
 		Commands:    []tundiag.CommandEvidence{commandEvidence(addressResult), commandEvidence(ruleResult)},
 		PolicyRules: nonEmptyLines(ruleResult.stdout),
 	}}
-	if snapshot.IPv6.Status != netsnapshot.StatusDetected && len(uplinkAddresses) == 0 && len(tunAddresses) == 0 {
+	if addressErr != nil || ruleErr != nil ||
+		(snapshot.IPv6.Status != netsnapshot.StatusDetected && snapshot.IPv6.Status != netsnapshot.StatusMissing) ||
+		snapshot.DefaultIPv6.Status != snapshot.IPv6.Status {
+		evidence.State = "inspection_unavailable"
+		result.Status = tundiag.ProbeFail
+		result.Classification = tundiag.ClassInternalDiagnosticError
+		result.Error = "IPv6 address, rule or default route inspection unavailable"
+		return result
+	}
+	if snapshot.IPv6.Status == netsnapshot.StatusMissing && len(uplinkAddresses) == 0 && len(tunAddresses) == 0 {
 		evidence.State = "not_present"
 		result.Status = tundiag.ProbeFail
 		result.Classification = tundiag.ClassIPv6NotPresent
 		result.Error = "host has no detected global-unicast IPv6 path"
-		return result
-	}
-	if addressErr != nil || ruleErr != nil {
-		evidence.State = "unusable"
-		result.Status = tundiag.ProbeFail
-		result.Classification = tundiag.ClassIPv6Unusable
-		result.Error = errors.Join(addressErr, ruleErr).Error()
 		return result
 	}
 	if snapshot.DefaultIPv6.Status != netsnapshot.StatusDetected {
@@ -324,6 +349,12 @@ func probeTunIPv6Path(ctx context.Context, client tundiag.NetworkClient, plan pl
 		return result
 	}
 	if route.Interface != tunName {
+		if route.Interface != "" && route.Interface != "lo" && input.directIPv6Blocked != nil &&
+			input.directIPv6Blocked(ctx, input.state.TransactionID, tunName) {
+			evidence.State = "direct_blocked"
+			result.Status = tundiag.ProbePass
+			return result
+		}
 		evidence.State = "possible_leak"
 		result.Status = tundiag.ProbeFail
 		result.Classification = tundiag.ClassIPv6Leak

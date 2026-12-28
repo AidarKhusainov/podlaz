@@ -62,6 +62,10 @@ func withTunRollbackCompleted(err error) error {
 		copy := *verification
 		copy.RollbackCompleted = true
 		completed = &copy
+		var diagnostic tunFailureDiagnosticError
+		if errors.As(err, &diagnostic) {
+			completed = withTunFailureDiagnosticSummary(completed, diagnostic.summary)
+		}
 	} else {
 		completed = fmt.Errorf("%w; rolled back applied podlaz-owned networking state", err)
 	}

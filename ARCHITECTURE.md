@@ -150,6 +150,8 @@ Status is a projection over typed evidence. Lifecycle state, runtime warnings, r
 
 `Disconnected` requires conclusively inactive lifecycle evidence. Incomplete/unavailable inspection projects to `Unknown`. `Connecting`/`Reconnecting` are normal progress states. A committed transaction is historical transaction evidence, not proof of current TUN health.
 
+Loss or replacement of the NetworkManager or systemd-resolved bus owner triggers a fresh observation, even if the kernel uplink did not change. Service events confer no cleanup authority. When DNS and TCP succeed but every sampled TLS and HTTPS path across multiple providers fails, health remains degraded during bounded revalidation. Those mixed results alone cannot authorize teardown. A later successful observation can restore verified health.
+
 `podlaz debug doctor --tun` is daemon-backed because authoritative active-session, transaction, route, resolver, and ownership evidence belongs to the daemon. Diagnostic persistence failure must not leave or advertise a report as successfully written.
 
 ## Package/runtime contract

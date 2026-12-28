@@ -7,7 +7,6 @@ import (
 
 	"github.com/AidarKhusainov/podlaz/internal/network/planner"
 	txstate "github.com/AidarKhusainov/podlaz/internal/state"
-	"github.com/AidarKhusainov/podlaz/internal/tundiag"
 )
 
 func (m *XrayManager) collectTunRevalidationFailureDiagnostics(ctx context.Context, plan planner.TunPlan, cause error) tunFailureDiagnosticSummary {
@@ -39,16 +38,7 @@ func (m *XrayManager) collectTunRevalidationFailureDiagnostics(ctx context.Conte
 	}
 
 	input.snapshot = m.collectTunSnapshot(ctx, tunSnapshotOptionsForState(state))
-	report, persisted := m.runAndPersistTunFailureDiagnostics(ctx, input, cause)
-	classification := report.PrimaryClassification
-	if classification == "" {
-		classification = tundiag.ClassInternalDiagnosticError
-	}
-	return tunFailureDiagnosticSummary{
-		PrimaryClassification: classification,
-		ReportPath:            report.ReportPath,
-		Persisted:             persisted,
-	}
+	return m.runAndPersistTunFailureDiagnostics(ctx, input, cause)
 }
 
 func tunRevalidationDiagnosticFailurePhase(cause error) string {

@@ -39,7 +39,7 @@ func TestFinalizeTreatsLiveInactiveReportAsUnavailable(t *testing.T) {
 func TestFinalizeTreatsOnePMTUTransferFailureAsDegradedEvidence(t *testing.T) {
 	report := Finalize(Report{Probes: []ProbeResult{
 		{ID: "https-small", Layer: LayerHTTPS, Status: ProbePass},
-		{ID: "pmtu-one", Layer: LayerPMTU, Status: ProbeFail, Classification: ClassHTTPSFailure, Evidence: Evidence{HTTP: &HTTPEvidence{ResponseAccepted: true, FailurePhase: "body_timeout"}}},
+		{ID: "pmtu-cloudflare-16k", Layer: LayerPMTU, Status: ProbeFail, Classification: ClassHTTPSFailure, Evidence: Evidence{HTTP: &HTTPEvidence{ResponseAccepted: true, FailurePhase: "body_timeout"}}},
 	}})
 	if report.Status != StatusDegraded || report.PrimaryClassification != "" {
 		t.Fatalf("unexpected single PMTU evidence result: %#v", report)
@@ -49,10 +49,47 @@ func TestFinalizeTreatsOnePMTUTransferFailureAsDegradedEvidence(t *testing.T) {
 func TestFinalizeRequiresTwoIndependentPMTUTransportFailures(t *testing.T) {
 	report := Finalize(Report{Probes: []ProbeResult{
 		{ID: "https-small", Layer: LayerHTTPS, Status: ProbePass},
-		{ID: "pmtu-one", Layer: LayerPMTU, Status: ProbeFail, Classification: ClassHTTPSFailure, Evidence: Evidence{HTTP: &HTTPEvidence{StatusCode: 200, ResponseAccepted: true, FailurePhase: "body_transport"}}},
-		{ID: "pmtu-two", Layer: LayerPMTU, Status: ProbeFail, Classification: ClassTimeout, Evidence: Evidence{HTTP: &HTTPEvidence{StatusCode: 206, ResponseAccepted: true, FailurePhase: "body_timeout"}}},
+		{ID: "pmtu-cloudflare-16k", Layer: LayerPMTU, Status: ProbeFail, Classification: ClassHTTPSFailure, Evidence: Evidence{HTTP: &HTTPEvidence{StatusCode: 200, ResponseAccepted: true, FailurePhase: "body_transport"}}},
+		{ID: "pmtu-hetzner-16k", Layer: LayerPMTU, Status: ProbeFail, Classification: ClassTimeout, Evidence: Evidence{HTTP: &HTTPEvidence{StatusCode: 206, ResponseAccepted: true, FailurePhase: "body_timeout"}}},
 	}})
 	if report.Status != StatusUnhealthy || report.PrimaryClassification != ClassLikelyPMTUBlackhole {
 		t.Fatalf("unexpected corroborated PMTU result: %#v", report)
+	}
+}
+
+func TestPMTUCorroborationRequiresIndependentTargetsAndHealthyLowerLayers(t *testing.T) {
+	failure := func(id string) ProbeResult {
+		return ProbeResult{
+			ID: id, Layer: LayerPMTU, Status: ProbeFail, Classification: ClassTimeout,
+			Evidence: Evidence{HTTP: &HTTPEvidence{StatusCode: 200, ResponseAccepted: true, FailurePhase: "body_timeout"}},
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		second string
+		lower  ProbeResult
+	}{
+		{"duplicate transfer", "pmtu-cloudflare-16k", ProbeResult{}},
+		{"unidentified provider", "unidentified", ProbeResult{}},
+		{"DNS timeout", "pmtu-hetzner-16k", ProbeResult{ID: "dns-udp", Layer: LayerDNS, Status: ProbeFail, Classification: ClassTimeout}},
+		{"invalid route", "pmtu-hetzner-16k", ProbeResult{ID: "route-ipv4", Layer: LayerRoute, Status: ProbeFail, Classification: ClassRouteFailure}},
+		{"system resolver", "pmtu-hetzner-16k", ProbeResult{ID: "lifecycle-failure", Layer: LayerSession, Status: ProbeFail, Classification: ClassSystemResolverFailure}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			report := Finalize(Report{Probes: []ProbeResult{
+				{ID: "https-cloudflare-small", Layer: LayerHTTPS, Status: ProbePass},
+				failure("pmtu-cloudflare-16k"), failure(tc.second),
+			}})
+			if tc.lower.ID != "" {
+				report.Probes = append(report.Probes, tc.lower)
+			}
+			report = Finalize(report)
+			if _, claimed := report.Probe("pmtu-corroboration"); claimed || report.PrimaryClassification == ClassLikelyPMTUBlackhole {
+				t.Fatalf("PMTU diagnosis lacks independent evidence: %#v", report)
+			}
+			if tc.lower.ID != "" && report.PrimaryClassification != tc.lower.Classification {
+				t.Fatalf("lower-layer failure was lost: %#v", report)
+			}
+		})
 	}
 }

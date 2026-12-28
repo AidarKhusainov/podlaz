@@ -97,6 +97,12 @@ func (s *tunReconciliationSupervisor) RunRound(round tunReconciliationRound) tun
 		return s.reconcileOrBoundedTerminal(round)
 	}
 	if sufficientIndependentPositiveEvidence(round.Evidence.Probes) {
+		// DNS and a bare TCP handshake can succeed even when every independent
+		// encrypted path fails. This contradicts verified health, but filtered
+		// diagnostic targets alone do not authorize dismantling protection.
+		if independentEncryptedProbesFailed(round.Evidence.Probes) {
+			return s.retryOrBoundedTerminal(round, api.TunHealthConnectivityFailed, false)
+		}
 		s.clearCycle(round.NetworkSessionID)
 		return tunReconciliationDecision{Kind: tunDecisionVerified, NetworkSessionID: round.NetworkSessionID}
 	}
@@ -201,6 +207,24 @@ func sufficientIndependentPositiveEvidence(probes []tunProbeEvidence) bool {
 		providers[provider] = struct{}{}
 	}
 	return len(providers) >= 2
+}
+
+func independentEncryptedProbesFailed(probes []tunProbeEvidence) bool {
+	failed := make(map[string]struct{})
+	for _, probe := range probes {
+		if probe.Group != "tls" && probe.Group != "https" {
+			continue
+		}
+		provider := strings.TrimSpace(probe.Provider)
+		if provider == "" {
+			continue
+		}
+		if probe.Success {
+			return false
+		}
+		failed[provider] = struct{}{}
+	}
+	return len(failed) >= 2
 }
 
 func independentFailedProviderCount(probes []tunProbeEvidence) int {

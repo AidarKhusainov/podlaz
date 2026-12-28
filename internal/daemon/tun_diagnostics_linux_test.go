@@ -138,9 +138,9 @@ func TestProbeTunMarkedEgressBypassAcceptsKernelHexMark(t *testing.T) {
 
 func TestProbeTunDNSStateRejectsForeignRouteOnlyOwner(t *testing.T) {
 	result := probeTunDNSState(planner.TunPlan{DNS: planner.TunDNSPlan{TargetLink: "podlaz0", Servers: []string{"1.1.1.1"}}}, netsnapshot.Snapshot{
-		DNS: netsnapshot.DNS{ResolvedLinks: []netsnapshot.ResolvedLink{
+		DNS: netsnapshot.DNS{Resolved: netsnapshot.Finding{Status: netsnapshot.StatusDetected}, ResolvedLinks: []netsnapshot.ResolvedLink{
 			{Name: "podlaz0", DNSServers: []string{"1.1.1.1"}, DNSDomains: []string{"~."}, Protocols: []string{"+DefaultRoute"}},
-			{Name: "wg0", DNSDomains: []string{"~."}},
+			{Name: "wg0", DNSDomains: []string{"~."}, Protocols: []string{"+DefaultRoute"}},
 		}},
 	})
 	if result.Status != tundiag.ProbeFail || result.Classification != tundiag.ClassForeignDNSConflict {

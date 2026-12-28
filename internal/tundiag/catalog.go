@@ -5,6 +5,10 @@ import (
 	"time"
 )
 
+// An absolute name prevents resolver search domains from turning a local
+// wildcard answer into a false .invalid interception finding.
+const negativeDNSName = "podlaz-diagnostic.invalid."
+
 type TargetKind string
 
 const (
@@ -77,8 +81,8 @@ var targetCatalog = []Target{
 	{
 		ID: "dns-system-nxdomain", Kind: TargetDNS,
 		Purpose: "Detect DNS interception or hijacking.", Method: "system resolver lookup",
-		ExpectedSuccess: "NXDOMAIN for a reserved .invalid name", Host: "podlaz-diagnostic.invalid",
-		Timeout: 4 * time.Second, PrivacyNote: "The configured resolver receives one A query under the reserved .invalid domain.", Required: true,
+		ExpectedSuccess: "NXDOMAIN for a reserved .invalid name", Host: negativeDNSName,
+		Timeout: 4 * time.Second, PrivacyNote: "The system resolver checks an absolute name under the reserved .invalid domain.", Required: true,
 	},
 	{
 		ID: "tcp-443-cloudflare", Kind: TargetTCP,

@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/AidarKhusainov/podlaz/internal/api"
+	"github.com/AidarKhusainov/podlaz/internal/network/planner"
 	"github.com/AidarKhusainov/podlaz/internal/tundiag"
 )
 
@@ -13,6 +15,8 @@ type reconciliationProbeClient struct {
 	httpsTargets []string
 	dnsUDPErr    error
 	dnsTCPCalls  int
+	tlsErr       error
+	googleErr    error
 }
 
 func (c *reconciliationProbeClient) DNSUDP(context.Context, string, string, uint16) (tundiag.DNSEvidence, error) {
@@ -32,6 +36,9 @@ func (c *reconciliationProbeClient) TCP(context.Context, string, uint16) (time.D
 }
 
 func (c *reconciliationProbeClient) TLS(context.Context, string, uint16) (tundiag.TLSEvidence, error) {
+	if c.tlsErr != nil {
+		return tundiag.TLSEvidence{}, c.tlsErr
+	}
 	return tundiag.TLSEvidence{Version: "TLS 1.3"}, nil
 }
 
@@ -40,7 +47,48 @@ func (c *reconciliationProbeClient) HTTPS(_ context.Context, target tundiag.Targ
 	if target.ID == "https-cloudflare-small" {
 		return tundiag.HTTPEvidence{}, errors.New("synthetic Cloudflare endpoint failure")
 	}
+	if c.googleErr != nil {
+		return tundiag.HTTPEvidence{}, c.googleErr
+	}
 	return tundiag.HTTPEvidence{StatusCode: 204}, nil
+}
+
+func TestReconciliationDistinguishesPartialReachabilityFromVerifiedHealth(t *testing.T) {
+	now := time.Unix(100, 0)
+	supervisor := newTunReconciliationSupervisorWithPolicy(func() time.Time { return now }, time.Minute, 1)
+	client := &reconciliationProbeClient{}
+	runtime := newTunEvidenceRevalidationRuntime(func(ctx context.Context) (tunReconciliationRound, error) {
+		probes, err := collectTunRevalidationProbeEvidence(ctx, revalidationDataPlanePlanForTest(), client)
+		return tunReconciliationRound{
+			NetworkSessionID: "session-example",
+			Evidence:         tunEvidenceSet{Mandatory: issue262ProvenMandatoryEvidence(), Probes: probes},
+		}, err
+	}, supervisor)
+	runtime.PrepareInitialize()
+	status := api.StatusResponse{Connection: "active", Mode: planner.ModeTun}
+	check := func(trigger tunRevalidationTrigger, kind tunReconciliationDecisionKind, want api.TunHealthState, classification api.TunHealthClassification) {
+		t.Helper()
+		got := runtime.RunEvidenceRound(context.Background(), trigger, 1)
+		if got.Kind != kind || got.Disposition != nil {
+			t.Fatalf("unexpected decision with working DNS and TCP: %#v", got)
+		}
+		assertTunHealth(t, decorateTunHealth(status, runtime.tunRevalidationRuntime).TunHealth, want, 1, classification)
+	}
+
+	// Both specific web endpoints may be filtered while authenticated TLS
+	// still works. A raw socket alone cannot establish that distinction.
+	client.googleErr = errors.New("web endpoint filtered")
+	check(tunRevalidationTriggerInitial, tunDecisionVerified, api.TunHealthVerified, "")
+	client.tlsErr = errors.New("TLS handshake failed")
+	check(tunRevalidationTriggerResume, tunDecisionRetry, api.TunHealthDegraded, api.TunHealthConnectivityFailed)
+	check(tunRevalidationTriggerSourceResync, tunDecisionRetry, api.TunHealthDegraded, api.TunHealthConnectivityFailed)
+	now = now.Add(2 * time.Minute)
+	check(tunRevalidationTriggerSourceResync, tunDecisionBlockedOwnership, api.TunHealthDegraded, api.TunHealthRevalidationTimeout)
+
+	// One independent HTTPS success restores the proof even if TLS and HTTPS
+	// still fail for the other provider.
+	client.googleErr = nil
+	check(tunRevalidationTriggerRoute, tunDecisionVerified, api.TunHealthVerified, "")
 }
 
 func TestProbeEvidenceContinuesAfterOneProviderFailure(t *testing.T) {
