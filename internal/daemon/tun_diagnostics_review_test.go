@@ -52,8 +52,8 @@ func TestPersistTunDiagnosticReportDoesNotAdvertiseMissingFile(t *testing.T) {
 	if err := os.WriteFile(runtimePath, []byte("blocked"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	manager := &XrayManager{RuntimeDir: runtimePath}
-	report, persisted := manager.persistTunDiagnosticReport(tundiag.Report{})
+	manager := &XrayManager{RuntimeDir: runtimePath, state: productionTunDiagnosticInput().state}
+	report, persisted := manager.persistTunDiagnosticReport(tundiag.Report{}, manager.state.TransactionID)
 	if persisted || report.ReportPath != "" {
 		t.Fatalf("failed persistence must not advertise a report path: persisted=%t report=%#v", persisted, report)
 	}

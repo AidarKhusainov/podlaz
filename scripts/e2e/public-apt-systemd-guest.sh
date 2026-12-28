@@ -9,17 +9,25 @@ MACHINE="podlaz-public-apt"
 APT_URL="https://aidarkhusainov.github.io/podlaz/apt"
 EXPECTED_FINGERPRINT="7C6F4EF9CDE73501E79CCC63E2F6F280766864C2"
 PREVIOUS_VERSION="0.2.42"
-CURRENT_VERSION="0.2.47"
 PREVIOUS_COMMIT="6e933a9f1b471c83ba884ee1f0569286f1dafdce"
 PREVIOUS_SHA256="62acca173c0618ef3c13c7bdd810a128d42fd8c9df38d951dfb314167e2659da"
-: "${PODLAZ_APT_CURRENT_COMMIT:?Exact published release commit required}"
-: "${PODLAZ_APT_CURRENT_SHA256:?Exact release package SHA256 required}"
 : "${PODLAZ_APT_SIGNING_FINGERPRINT:?Independent signing authority required}"
 
 fail() { printf 'public-apt-guest: %s\n' "$*" >&2; exit 1; }
 [[ "$(printf %s "${PODLAZ_APT_SIGNING_FINGERPRINT}" | tr "[:lower:]" "[:upper:]")" == "${EXPECTED_FINGERPRINT}" ]] || fail "unexpected production signing fingerprint"
-[[ "${PODLAZ_APT_CURRENT_COMMIT}" =~ ^[a-f0-9]{40}$ ]] || fail "invalid release commit"
-[[ "${PODLAZ_APT_CURRENT_SHA256}" =~ ^[a-f0-9]{64}$ ]] || fail "invalid release package digest"
+# Only the host-side GitHub Release resolver needs the read token.
+host_token="${GH_TOKEN:-}"
+unset GH_TOKEN GITHUB_TOKEN
+if (( $# == 0 )); then
+  CURRENT_VERSION="${PODLAZ_APT_EXPECTED_VERSION:?Exact published release version required}"
+  : "${PODLAZ_APT_CURRENT_COMMIT:?Exact published release commit required}"
+  : "${PODLAZ_APT_CURRENT_SHA256:?Exact release package SHA256 required}"
+elif [[ $# == 1 && "$1" == --published-candidate ]]; then
+  [[ -z "${PODLAZ_APT_EXPECTED_VERSION:-}${PODLAZ_APT_CURRENT_COMMIT:-}${PODLAZ_APT_CURRENT_SHA256:-}" ]] || fail "conflicting release identities"
+  : "${host_token:?Host-side GitHub Release access required}"
+else
+  fail "expected no arguments or --published-candidate"
+fi
 
 cleanup() {
   sudo -n machinectl terminate "${MACHINE}" >/dev/null 2>&1 || true
@@ -61,11 +69,29 @@ guest curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
 published="$(guest /bin/bash -lc "gpg --batch --show-keys --with-colons /tmp/podlaz-keyring.gpg 2>/dev/null | awk -F: '\$1 == \"fpr\" {print toupper(\$10); exit}'")"
 [[ "${published}" == "${EXPECTED_FINGERPRINT}" ]] || fail "public key fingerprint mismatch"
 guest install -m 0644 /tmp/podlaz-keyring.gpg /etc/apt/keyrings/podlaz-archive-keyring.gpg
-guest /bin/bash -lc "printf 'Types: deb\\nURIs: %s\\nSuites: stable\\nComponents: main\\nArchitectures: amd64\\nSigned-By: /etc/apt/keyrings/podlaz-archive-keyring.gpg\\n' '${APT_URL}' >/etc/apt/sources.list.d/podlaz.sources"
+guest /bin/bash -lc "printf 'Types: deb\\nURIs: %s\\nSuites: stable\\nComponents: main\\nArchitectures: amd64\\nSigned-By: /etc/apt/keyrings/podlaz-archive-keyring.gpg %s\\n' '${APT_URL}' '${EXPECTED_FINGERPRINT}' >/etc/apt/sources.list.d/podlaz.sources"
 guest apt-get update
-guest apt-cache policy podlaz | grep -F "${APT_URL}" >/dev/null || fail "HTTPS origin absent"
-guest apt-cache policy podlaz | grep -F "${PREVIOUS_VERSION}" >/dev/null || fail "baseline missing from public index"
-guest apt-cache policy podlaz | grep -F "${CURRENT_VERSION}" >/dev/null || fail "candidate missing from public index"
+candidate="$(guest apt-cache policy podlaz | awk '/Candidate:/ {print $2}')"
+[[ "${candidate}" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]] || fail "invalid APT candidate version"
+dpkg --compare-versions "${candidate}" gt "${PREVIOUS_VERSION}" || fail "candidate must upgrade the baseline"
+guest apt-cache madison podlaz | awk -v url="${APT_URL}" -v old="${PREVIOUS_VERSION}" -v current="${candidate}" '
+  $1 == "podlaz" && $5 == url && $6 == "stable/main" && $7 == "amd64" {
+    if ($3 == old) baseline = 1
+    if ($3 == current) candidate = 1
+  }
+  END { exit !(baseline && candidate) }
+' || fail "candidate or baseline missing from public HTTPS origin"
+if [[ "${1:-}" == --published-candidate ]]; then
+  echo "public-apt-guest: checking signed APT candidate ${candidate} against its GitHub Release"
+  identity="${ROOT}/release-identity"
+  GH_TOKEN="${host_token}" REQUESTED_VERSION="${candidate}" GITHUB_OUTPUT="${identity}" bash scripts/ci/public-apt-release.sh
+  CURRENT_VERSION="$(awk -F= '$1 == "version" {print $2}' "${identity}")"
+  PODLAZ_APT_CURRENT_COMMIT="$(awk -F= '$1 == "commit" {print $2}' "${identity}")"
+  PODLAZ_APT_CURRENT_SHA256="$(awk -F= '$1 == "digest" {print $2}' "${identity}")"
+fi
+[[ "${candidate}" == "${CURRENT_VERSION}" ]] || fail "expected ${CURRENT_VERSION} in public index, got ${candidate}"
+[[ "${PODLAZ_APT_CURRENT_COMMIT}" =~ ^[a-f0-9]{40}$ ]] || fail "invalid release commit"
+[[ "${PODLAZ_APT_CURRENT_SHA256}" =~ ^[a-f0-9]{64}$ ]] || fail "invalid release package digest"
 
 for version in "${PREVIOUS_VERSION}" "${CURRENT_VERSION}"; do
   guest /bin/bash -lc "mkdir -p /tmp/podlaz-apt-packages && cd /tmp/podlaz-apt-packages && apt-get download 'podlaz=${version}'"

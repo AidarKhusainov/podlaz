@@ -36,7 +36,7 @@ func StandardProbes(adapters ProbeAdapters) []Probe {
 		standardProbe("dns-udp", LayerDNS, "configured DNS server UDP/53", 4*time.Second, []string{"dns-state"}, adapters.DNSUDP),
 		standardProbe("dns-tcp", LayerDNS, "configured DNS server TCP/53", 4*time.Second, []string{"dns-state"}, adapters.DNSTCP),
 		standardProbe("dns-system-resolution", LayerDNS, "example.com", 4*time.Second, []string{"dns-state"}, adapters.SystemResolver),
-		standardProbe("dns-nxdomain-integrity", LayerDNS, "podlaz-diagnostic.invalid", 4*time.Second, []string{"dns-state"}, adapters.NXDomainIntegrity),
+		standardProbe("dns-nxdomain-integrity", LayerDNS, negativeDNSName, 4*time.Second, []string{"dns-state"}, adapters.NXDomainIntegrity),
 		standardProbe("tcp-443", LayerTCP, "www.cloudflare.com:443", 4*time.Second, []string{"dns-system-resolution"}, adapters.TCP443),
 		standardProbe("tls", LayerTLS, "www.cloudflare.com:443", 5*time.Second, []string{"tcp-443"}, adapters.TLS),
 		standardProbe("https-cloudflare-small", LayerHTTPS, "https://www.cloudflare.com/cdn-cgi/trace", 6*time.Second, []string{"tls"}, adapters.HTTPSCloudflare),

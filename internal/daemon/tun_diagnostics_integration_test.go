@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -45,7 +46,10 @@ func TestRunAndPersistTunDiagnosticsDetectsMissingTunThroughProductionPath(t *te
 	input.snapshot.TunDevices = nil
 	installProductionTunDiagnosticCommandRunner(t, nil)
 
-	report := (&XrayManager{RuntimeDir: t.TempDir()}).runAndPersistTunDiagnostics(context.Background(), input)
+	report := (&XrayManager{RuntimeDir: t.TempDir(), state: input.state}).runAndPersistTunDiagnostics(context.Background(), input)
+	if report.ReportPath == "" {
+		t.Fatal("live doctor did not save its current transaction evidence")
+	}
 	assertProbeClassification(t, report, "session", tundiag.ClassOwnershipMismatch)
 }
 
@@ -190,7 +194,7 @@ func productionTunDiagnosticInput() tunDiagnosticInput {
 			IPv4:        netsnapshot.Finding{Status: netsnapshot.StatusDetected},
 			IPv6:        netsnapshot.Finding{Status: netsnapshot.StatusDetected},
 			TunDevices:  []netsnapshot.TunDevice{{Name: netsnapshot.DefaultTunName, Status: netsnapshot.StatusDetected}},
-			DNS: netsnapshot.DNS{ResolvedLinks: []netsnapshot.ResolvedLink{{
+			DNS: netsnapshot.DNS{Resolved: netsnapshot.Finding{Status: netsnapshot.StatusDetected}, ResolvedLinks: []netsnapshot.ResolvedLink{{
 				Name:       netsnapshot.DefaultTunName,
 				DNSServers: []string{"1.1.1.1"},
 				DNSDomains: []string{"~."},
@@ -212,6 +216,10 @@ func installProductionTunDiagnosticCommandRunner(t *testing.T, routeInterfaces m
 		}
 		if strings.Join(args, " ") == "-4 rule show" {
 			result.stdout = "9999: to 203.0.113.10 lookup main\n10000: from all lookup podlaz\n"
+			return result, nil
+		}
+		if strings.Join(args, " ") == "-6 rule show" {
+			result.stdout = "32766: from all lookup main\n"
 			return result, nil
 		}
 		if strings.Join(args, " ") == "-6 -brief address show" {
@@ -321,4 +329,140 @@ func assertProbeClassification(t *testing.T, report tundiag.Report, id string, c
 		t.Fatalf("unexpected %s probe: %#v", id, probe)
 	}
 	return probe
+}
+
+func TestTunDoctorRequiresPositiveIPv6AbsenceEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		status  netsnapshot.Status
+		command string
+	}{
+		{"unknown default route", netsnapshot.StatusUnknown, ""},
+		{"address inspection failed", netsnapshot.StatusMissing, "-6 -brief address show"},
+		{"rule inspection failed", netsnapshot.StatusMissing, "-6 rule show"},
+		{"confirmed absent", netsnapshot.StatusMissing, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := productionTunDiagnosticInput()
+			input.snapshot.IPv6.Status = tc.status
+			input.snapshot.DefaultIPv6 = netsnapshot.Route{Status: tc.status}
+			original := tunDiagnosticCommandRunner
+			t.Cleanup(func() { tunDiagnosticCommandRunner = original })
+			tunDiagnosticCommandRunner = func(_ context.Context, _ string, args ...string) (tunDiagnosticCommandResult, error) {
+				if strings.Join(args, " ") == tc.command {
+					return tunDiagnosticCommandResult{exitCode: 1}, errors.New("inspection failed")
+				}
+				return tunDiagnosticCommandResult{}, nil
+			}
+			result := buildPhaseAwareTunDiagnosticAdapters(input).IPv6(context.Background())
+			if tc.status == netsnapshot.StatusMissing && tc.command == "" {
+				if result.Classification != tundiag.ClassIPv6NotPresent {
+					t.Fatalf("positive absence was lost: %#v", result)
+				}
+				return
+			}
+			if result.Status != tundiag.ProbeFail || result.Classification != tundiag.ClassInternalDiagnosticError || result.Evidence.IPv6.State != "inspection_unavailable" {
+				t.Fatalf("unavailable evidence was treated as IPv6 absence: %#v", result)
+			}
+		})
+	}
+}
+
+func TestTunDoctorDoesNotDialDirectIPv6AndRequiresVerifiedBarrier(t *testing.T) {
+	installDiagnosticResolver(t)
+	installProductionTunDiagnosticCommandRunner(t, map[string]string{"2001:db8::20": "eth0"})
+	for _, blocked := range []bool{false, true} {
+		input := productionTunDiagnosticInput()
+		checked := false
+		input.directIPv6Blocked = func(_ context.Context, transactionID, tunName string) bool {
+			checked = true
+			return blocked && transactionID == input.state.TransactionID && tunName == input.plan.TunDevice.Name
+		}
+		client := tundiag.NetworkClient{DialContext: func(context.Context, string, string) (net.Conn, error) {
+			t.Fatal("doctor must not send a direct IPv6 probe")
+			return nil, errors.New("unexpected direct dial")
+		}}
+		probe := probeTunIPv6Path(context.Background(), client, input)
+		if !checked {
+			t.Fatal("direct IPv6 route was not checked against the privacy envelope")
+		}
+		if blocked {
+			if probe.Status != tundiag.ProbePass || probe.Evidence.IPv6.State != "direct_blocked" || probe.Classification != "" {
+				t.Fatalf("verified block reported as an IPv6 leak: %#v", probe)
+			}
+		} else if probe.Status != tundiag.ProbeFail || probe.Classification != tundiag.ClassIPv6Leak {
+			t.Fatalf("unprotected IPv6 route accepted: %#v", probe)
+		}
+	}
+}
+
+func TestTunDoctorDistinguishesUnavailableResolverFromInvalidComposition(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*netsnapshot.DNS)
+		want   tundiag.Classification
+	}{
+		{"unavailable", func(dns *netsnapshot.DNS) {
+			dns.Resolved.Status = netsnapshot.StatusUnknown
+			dns.ResolvedLinks = nil
+		}, tundiag.ClassInternalDiagnosticError},
+		{"additional server", func(dns *netsnapshot.DNS) {
+			dns.ResolvedLinks[0].DNSServers = append(dns.ResolvedLinks[0].DNSServers, "192.0.2.53")
+		}, tundiag.ClassDNSApplyFailure},
+		{"wrong current server", func(dns *netsnapshot.DNS) {
+			dns.ResolvedLinks[0].CurrentDNSServer = "192.0.2.54"
+		}, tundiag.ClassDNSApplyFailure},
+		{"additional domain", func(dns *netsnapshot.DNS) {
+			dns.ResolvedLinks[0].DNSDomains = append(dns.ResolvedLinks[0].DNSDomains, "~example.test")
+		}, tundiag.ClassDNSApplyFailure},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := productionTunDiagnosticInput()
+			installProductionTunDiagnosticCommandRunner(t, nil)
+			tc.change(&input.snapshot.DNS)
+			probe := buildPhaseAwareTunDiagnosticAdapters(input).DNSState(context.Background())
+			if probe.Status != tundiag.ProbeFail || probe.Classification != tc.want {
+				t.Fatalf("incorrect DNS assessment: %#v", probe)
+			}
+		})
+	}
+}
+
+func TestTunDoctorStillRejectsReservedNameSubstitution(t *testing.T) {
+	installDiagnosticResolver(t)
+	probe := buildPhaseAwareTunDiagnosticAdapters(productionTunDiagnosticInput()).NXDomainIntegrity(context.Background())
+	if probe.Status != tundiag.ProbeFail || probe.Classification != tundiag.ClassDNSHijackDetected {
+		t.Fatalf("reserved .invalid name resolution accepted: %#v", probe)
+	}
+}
+
+func TestIPv6DoctorLeavesPriorBootSessionUntouched(t *testing.T) {
+	store := seededProtectedNetworkSessionStore(t, networkSessionIntentResume)
+	manager := NewXrayManager(store.runtimeDir)
+	before, err := os.ReadFile(store.path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if manager.directIPv6Blocked(context.Background(), "unrelated-tx", "podlaz0") {
+		t.Fatal("prior boot was accepted as current protection")
+	}
+	after, err := os.ReadFile(store.path())
+	if err != nil || string(before) != string(after) {
+		t.Fatalf("read-only IPv6 inspection changed previous-boot session: %v", err)
+	}
+}
+
+func TestTunDoctorRequiresEstablishedForeignDNSOwnership(t *testing.T) {
+	installProductionTunDiagnosticCommandRunner(t, nil)
+	input := productionTunDiagnosticInput()
+	input.snapshot.DNS.ResolvedLinks = append(input.snapshot.DNS.ResolvedLinks, netsnapshot.ResolvedLink{
+		Name: "foreign0", DNSDomains: []string{"~."},
+	})
+	if probe := buildPhaseAwareTunDiagnosticAdapters(input).DNSState(context.Background()); probe.Status != tundiag.ProbePass {
+		t.Fatalf("inactive route-only record was mistaken for a competing owner: %#v", probe)
+	}
+	input.snapshot.DNS.ResolvedLinks[1].DNSServers = []string{"192.0.2.53"}
+	if probe := buildPhaseAwareTunDiagnosticAdapters(input).DNSState(context.Background()); probe.Status != tundiag.ProbeFail || probe.Classification != tundiag.ClassForeignDNSConflict {
+		t.Fatalf("established competing DNS owner was ignored: %#v", probe)
+	}
 }

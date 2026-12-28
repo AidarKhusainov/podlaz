@@ -1,11 +1,15 @@
 package daemon
 
 import (
+	"context"
+	"errors"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
 	"github.com/AidarKhusainov/podlaz/internal/api"
+	netexecutor "github.com/AidarKhusainov/podlaz/internal/network/executor"
 	"github.com/AidarKhusainov/podlaz/internal/network/planner"
 	txstate "github.com/AidarKhusainov/podlaz/internal/state"
 )
@@ -134,4 +138,114 @@ func TestProtectedReplacementSourceRejectsLiveProcessOnDegradedState(t *testing.
 	if _, err := loadProtectedTunReplacementSource(runtimeDir, managerState, process, session); err == nil {
 		t.Fatal("degraded source with a live process identity was accepted")
 	}
+}
+
+func TestProtectedReplacementPreparationFailureReconcilesOnlyExactTransition(t *testing.T) {
+	for _, stage := range []string{"before swap", "after swap", "verify", "foreign", "stop", "superseded"} {
+		t.Run(stage, func(t *testing.T) {
+			dir, manager, process, session := issue262ProtectedReplacementFixture(t, "active", true)
+			store := newNetworkSessionStateStore(dir, fixedBootID("boot-a"))
+			target := session.Request
+			target.Handoff = api.HandoffReplacePodlaz
+			target.Profile.Server = "192.0.2.20"
+			pending, err := store.BeginOrResume(target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			source, err := loadProtectedTunReplacementSource(dir, manager, process, pending)
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan := privacyLifecycleTunPlanForTest()
+			plan.ServerBypass.Destination = "192.0.2.20/32"
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			cause := errors.New("synthetic privacy preparation failure")
+			executor := &replacementPreparationFailureExecutor{
+				replacementRecoveryExecutor: &replacementRecoveryExecutor{exists: true, live: []string{"192.0.2.10"}},
+				stage:                       stage,
+				cause:                       cause,
+			}
+			executor.onFailure = func() {
+				cancel()
+				switch stage {
+				case "foreign":
+					executor.live = []string{"192.0.2.99"}
+				case "stop":
+					if err := store.SetIntent(networkSessionIntentDisconnect); err != nil {
+						t.Fatal(err)
+					}
+				case "superseded":
+					if _, _, err := store.Update(func(current *networkSessionState) error {
+						current.RecoveryEpoch++
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+
+			lifecycle, err := prepareProtectedTunReplacement(ctx, store, source, plan, executor)
+			if lifecycle != nil || !errors.Is(err, cause) {
+				t.Fatalf("preparation lost failure: lifecycle=%v err=%v", lifecycle != nil, err)
+			}
+			state, exists, loadErr := store.Load()
+			if loadErr != nil || !exists {
+				t.Fatalf("lost durable authority: %v", loadErr)
+			}
+			var incomplete protectedReplacementCleanupError
+			if stage == "foreign" || stage == "stop" || stage == "superseded" {
+				if !errors.As(err, &incomplete) || state.Replacement == nil || executor.replaceCalls != 1 || executor.applyCalls != 0 {
+					t.Fatal("uncertain or superseded preparation must retain exact cleanup authority without another swap")
+				}
+				if stage == "stop" && state.Intent != networkSessionIntentDisconnect {
+					t.Fatal("restored reconnect intent after stop")
+				}
+				return
+			}
+			if errors.As(err, &incomplete) || !reflect.DeepEqual(state, session) || !reflect.DeepEqual(executor.live, session.Protection.BootstrapIPv4) {
+				t.Fatalf("exact preparation rollback did not restore the source: pending=%v live=%v err=%v", state.Replacement != nil, executor.live, err)
+			}
+			if _, err := store.BeginOrResume(target); err != nil {
+				t.Fatalf("subsequent replacement blocked by failed preparation: %v", err)
+			}
+		})
+	}
+}
+
+type replacementPreparationFailureExecutor struct {
+	*replacementRecoveryExecutor
+	stage     string
+	cause     error
+	onFailure func()
+}
+
+func (e *replacementPreparationFailureExecutor) Replace(ctx context.Context, from, to netexecutor.PrivacyEnvelopePlan) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if e.stage == "before swap" {
+		e.onFailure()
+		return e.cause
+	}
+	if err := e.replacementRecoveryExecutor.Replace(ctx, from, to); err != nil {
+		return err
+	}
+	if e.replaceCalls == 1 && e.stage != "verify" {
+		e.onFailure()
+		return e.cause
+	}
+	return nil
+}
+
+func (e *replacementPreparationFailureExecutor) Verify(ctx context.Context, plan netexecutor.PrivacyEnvelopePlan) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if e.stage == "verify" && e.replaceCalls == 1 && e.onFailure != nil {
+		e.onFailure()
+		e.onFailure = nil
+		return e.cause
+	}
+	return e.replacementRecoveryExecutor.Verify(ctx, plan)
 }

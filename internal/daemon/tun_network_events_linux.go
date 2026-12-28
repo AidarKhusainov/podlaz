@@ -21,6 +21,11 @@ const (
 	logindManagerInterface = "org.freedesktop.login1.Manager"
 	logindPrepareForSleep  = "PrepareForSleep"
 
+	dbusBusName      = "org.freedesktop.DBus"
+	dbusBusPath      = dbus.ObjectPath("/org/freedesktop/DBus")
+	dbusOwnerChanged = "NameOwnerChanged"
+	resolvedBusName  = "org.freedesktop.resolve1"
+
 	networkManagerBusName             = "org.freedesktop.NetworkManager"
 	networkManagerActivePathNamespace = dbus.ObjectPath("/org/freedesktop/NetworkManager/ActiveConnection")
 	networkManagerActivePathPrefix    = string(networkManagerActivePathNamespace) + "/"
@@ -41,7 +46,7 @@ func startTunNetworkEventSources(ctx context.Context, notify tunNetworkEventNoti
 	}
 	startE2ETunTerminalFailureTrigger(ctx, notify)
 	go retryTunNetworkEventSource(ctx, "logind", runLogindSleepEvents, notify)
-	go retryTunNetworkEventSource(ctx, "networkmanager", runTunNetworkManagerActiveEvents, notify)
+	go retryTunNetworkEventSource(ctx, "network-services", runTunNetworkServiceEvents, notify)
 	go retryTunNetworkEventSource(ctx, "rtnetlink", runTunRtnetlinkEvents, notify)
 }
 
@@ -137,7 +142,7 @@ func runLogindSleepEvents(ctx context.Context, notify tunNetworkEventNotifyFunc,
 	}
 }
 
-func runTunNetworkManagerActiveEvents(ctx context.Context, notify tunNetworkEventNotifyFunc, ready tunNetworkEventReadyFunc) error {
+func runTunNetworkServiceEvents(ctx context.Context, notify tunNetworkEventNotifyFunc, ready tunNetworkEventReadyFunc) error {
 	conn, err := dbus.ConnectSystemBus(dbus.WithContext(ctx))
 	if err != nil {
 		return fmt.Errorf("connect system bus: %w", err)
@@ -154,6 +159,20 @@ func runTunNetworkManagerActiveEvents(ctx context.Context, notify tunNetworkEven
 		return fmt.Errorf("subscribe NetworkManager active-connection signal: %w", err)
 	}
 	defer func() { _ = conn.RemoveMatchSignal(options...) }()
+
+	// Either service can restart without changing a link, address, route or
+	// active connection. The owner change is only a hint to resample live state.
+	for _, name := range []string{networkManagerBusName, resolvedBusName} {
+		if err := conn.AddMatchSignalContext(ctx,
+			dbus.WithMatchSender(dbusBusName),
+			dbus.WithMatchObjectPath(dbusBusPath),
+			dbus.WithMatchInterface(dbusBusName),
+			dbus.WithMatchMember(dbusOwnerChanged),
+			dbus.WithMatchArg(0, name),
+		); err != nil {
+			return fmt.Errorf("subscribe network service owner change: %w", err)
+		}
+	}
 
 	signals := make(chan *dbus.Signal, 16)
 	conn.Signal(signals)
@@ -176,9 +195,30 @@ func runTunNetworkManagerActiveEvents(ctx context.Context, notify tunNetworkEven
 			}
 			if trigger, ok := tunNetworkManagerActiveSignalTrigger(signal); ok {
 				notify(trigger)
+			} else if trigger, ok := tunNetworkServiceOwnerTrigger(signal); ok {
+				notify(trigger)
 			}
 		}
 	}
+}
+
+func tunNetworkServiceOwnerTrigger(signal *dbus.Signal) (tunRevalidationTrigger, bool) {
+	if signal == nil || signal.Sender != dbusBusName || signal.Path != dbusBusPath ||
+		signal.Name != dbusBusName+"."+dbusOwnerChanged || len(signal.Body) != 3 {
+		return "", false
+	}
+	name, ok := signal.Body[0].(string)
+	if !ok || (name != networkManagerBusName && name != resolvedBusName) {
+		return "", false
+	}
+	oldOwner, oldOK := signal.Body[1].(string)
+	newOwner, newOK := signal.Body[2].(string)
+	if !oldOK || !newOK || oldOwner == newOwner ||
+		(oldOwner != "" && !strings.HasPrefix(oldOwner, ":")) ||
+		(newOwner != "" && !strings.HasPrefix(newOwner, ":")) {
+		return "", false
+	}
+	return tunRevalidationTriggerSourceResync, true
 }
 
 func tunNetworkManagerActiveSignalTrigger(signal *dbus.Signal) (tunRevalidationTrigger, bool) {

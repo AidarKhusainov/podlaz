@@ -50,11 +50,57 @@ func TestPublicAPTSmokeRunsAfterDeploymentAndDaily(t *testing.T) {
 	for _, required := range []string{
 		"  schedule:", "  workflow_dispatch:", "environment: apt-production",
 		"PODLAZ_APT_SIGNING_FINGERPRINT", "bash scripts/ci/public-apt-smoke.sh",
-		`version="${version#v}"`,
-		`[[ ! "${version}" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]`,
+		"bash scripts/ci/public-apt-release.sh",
+		"bash scripts/e2e/public-apt-systemd-guest.sh",
+		"PODLAZ_APT_CURRENT_COMMIT: ${{ needs.resolve.outputs.commit }}",
+		"PODLAZ_APT_CURRENT_SHA256: ${{ needs.resolve.outputs.digest }}",
 	} {
 		if !strings.Contains(d, required) {
 			t.Errorf("daily verification missing: %q", required)
 		}
+	}
+	if strings.Count(d, "PODLAZ_APT_EXPECTED_VERSION: ${{ needs.resolve.outputs.version }}") != 2 {
+		t.Fatal("smoke and installed upgrade must use the same release version")
+	}
+	if strings.Contains(d, "continue-on-error:") || strings.Contains(d, "pull_request:") ||
+		strings.Contains(d, "--published-candidate") {
+		t.Fatal("public APT drift must fail independent deployment monitoring")
+	}
+	guest, err := os.ReadFile("public-apt-systemd-guest.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(guest), `CURRENT_VERSION="${PODLAZ_APT_EXPECTED_VERSION:?`) {
+		t.Fatal("guest must use the requested release instead of a historical pin")
+	}
+}
+
+func TestSignedAPTRepositoryGuestChecksPublishedCandidateSeparately(t *testing.T) {
+	workflow := readAPTContractFile(t, "../../.github/workflows/hosted-apt-repository.yml")
+	local, public, found := strings.Cut(workflow, "\n  public-https-systemd-guest:")
+	if !found || !strings.Contains(local, "bash scripts/e2e/hosted-apt-repository.sh") ||
+		strings.Contains(local, "--published-candidate") {
+		t.Fatal("local signed repository and deployed APT must have independent qualification jobs")
+	}
+	for _, required := range []string{
+		"bash scripts/e2e/public-apt-systemd-guest.sh --published-candidate",
+		"PODLAZ_APT_SIGNING_FINGERPRINT:", "GH_REPO:", "GH_TOKEN:",
+	} {
+		if !strings.Contains(public, required) {
+			t.Errorf("missing public candidate verification step %q", required)
+		}
+	}
+	for _, forbidden := range []string{"gh release download", "PODLAZ_APT_CURRENT_", "PODLAZ_APT_EXPECTED_VERSION", "continue-on-error:"} {
+		if strings.Contains(public, forbidden) {
+			t.Errorf("public guest must resolve and verify the deployed candidate, found %q", forbidden)
+		}
+	}
+	guest := readAPTContractFile(t, "public-apt-systemd-guest.sh")
+	update := strings.Index(guest, "guest apt-get update")
+	resolve := strings.Index(guest, `REQUESTED_VERSION="${candidate}"`)
+	install := strings.Index(guest, "apt-get install -y \"podlaz=")
+	if update < 0 || resolve <= update || install <= resolve ||
+		!strings.Contains(guest, "bash scripts/ci/public-apt-release.sh") {
+		t.Fatal("the signed index must select the matching GitHub Release before guest installation")
 	}
 }

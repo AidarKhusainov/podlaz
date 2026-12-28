@@ -50,6 +50,7 @@ func TestDaemonStatusSemanticsAcceptsTerminalInactiveWithoutAuthority(t *testing
 	})
 
 	runDaemonStatusPredicate(t, "terminal-inactive", statusPath, true)
+	runDaemonStatusPredicate(t, "failed-connect-inactive", statusPath, false)
 
 	cleanupRequiredPath := writeDaemonStatusFixture(t, map[string]any{
 		"connection":            "inactive",
@@ -72,6 +73,12 @@ func TestDaemonStatusSemanticsAcceptsTerminalInactiveWithoutAuthority(t *testing
 		"transactions":          []map[string]any{},
 	})
 	runDaemonStatusPredicate(t, "terminal-inactive", wrongReasonPath, false)
+	runDaemonStatusPredicate(t, "failed-connect-inactive", wrongReasonPath, true)
+	runDaemonStatusPredicate(t, "failed-connect-inactive", writeDaemonStatusFixture(t, map[string]any{
+		"connection":      "inactive",
+		"terminal_reason": "vpn_connect_failed",
+		"transactions":    []map[string]any{{"state": "failed", "requires_cleanup": true}},
+	}), false)
 }
 
 func TestDaemonStatusSemanticsRequiresExactCommittedActiveTransaction(t *testing.T) {

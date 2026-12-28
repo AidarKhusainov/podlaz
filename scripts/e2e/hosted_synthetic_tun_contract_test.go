@@ -354,6 +354,8 @@ func TestHostedSyntheticTUNEndpointIsRoutedBehindGuestGateway(t *testing.T) {
 		`ENDPOINT_IP="172.31.253.1"`,
 		`ip link add dev "${HOST_ENDPOINT_DEV}" type dummy`,
 		`ip addr add "${ENDPOINT_CIDR}" dev "${HOST_ENDPOINT_DEV}"`,
+		`assert_synthetic_range_available "${SECOND_ENDPOINT_IP}/32"`,
+		`ip addr add "${SECOND_ENDPOINT_IP}/32" dev "${HOST_ENDPOINT_DEV}"`,
 		`ip link del dev "${HOST_ENDPOINT_DEV}"`,
 		`"${ENDPOINT_IP}:${port}"`,
 	)
@@ -361,6 +363,53 @@ func TestHostedSyntheticTUNEndpointIsRoutedBehindGuestGateway(t *testing.T) {
 		`"${HOST_IP}:${port}"`,
 		`@${HOST_IP}:`,
 	)
+}
+
+func TestHostedSyntheticTUNTransitionCredentialsAreEndpointSpecific(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq is required to exercise the installed profile fixture")
+	}
+	cmd := exec.Command("bash", "-c", `
+source ./hosted-synthetic-tun.sh
+XRAY_ROOT="$E2E_TMP_ROOT"
+config="$XRAY_ROOT/server.json"
+jq -n --arg ip "$ENDPOINT_IP" '{inbounds:[{listen:$ip,port:4321,protocol:"vless",settings:{clients:[{id:"first"}],decryption:"none"}}]}' >"$config"
+configure_transition_endpoints "$config" second rejected 4321
+[[ "$SECOND_ENDPOINT_IP" != "$ENDPOINT_IP" ]]
+jq -e --arg a "$ENDPOINT_IP" --arg b "$SECOND_ENDPOINT_IP" '
+  [.inbounds[] | [.listen,.port,.protocol,.settings.decryption,[.settings.clients[].id]]] ==
+  [[$a,4321,"vless","none",["first"]],[$b,4321,"vless","none",["second"]]]
+' "$config" >/dev/null
+grep -qF "vless://second@$SECOND_ENDPOINT_IP:4321?" "$XRAY_ROOT/second-client-uri"
+grep -qF "vless://rejected@$ENDPOINT_IP:4321?" "$XRAY_ROOT/rejected-client-uri"
+grep -qF "vless://first@$SECOND_ENDPOINT_IP:4321?" "$XRAY_ROOT/rejected-b-client-uri"
+`)
+	cmd.Env = append(os.Environ(), "E2E_ARTIFACT_DIR="+t.TempDir(), "E2E_TMP_ROOT="+t.TempDir())
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("validate off-link transition fixture: %v\n%s", err, output)
+	}
+}
+
+func TestHostedSyntheticTUNTransitionRequiresLiveCountersAndNoEscapedPackets(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq is required to exercise the packet counter contract")
+	}
+	cmd := exec.Command("bash", "-c", `
+source ./hosted-synthetic-tun.sh
+sudo() { jq -n --argjson samples "$packets" '{nftables:([$samples[] | {rule:{expr:[{counter:{packets:.}}]}}])}'; }
+packets='[0,0,0]'
+assert_transition_counters blocked
+if assert_transition_counters control; then exit 1; fi
+packets='[1,2,1]'
+assert_transition_counters control
+for packets in '[1,0,0]' '[0,1,0]' '[0,0,1]' '[0,0]' '[]'; do
+  if assert_transition_counters blocked || assert_transition_counters control; then exit 1; fi
+done
+`)
+	cmd.Env = append(os.Environ(), "E2E_ARTIFACT_DIR="+t.TempDir(), "E2E_TMP_ROOT="+t.TempDir())
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("validate transition counters: %v\n%s", err, output)
+	}
 }
 
 func TestHostedSyntheticTUNEvidenceSchemaIsBounded(t *testing.T) {

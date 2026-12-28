@@ -86,8 +86,8 @@ func prepareProtectedTunReplacement(
 		return nil, errors.New("protected replacement lost durable previous-generation authority")
 	}
 	if !reflect.DeepEqual(state.Replacement.PreviousRequest, source.Request) ||
-		!samePrivacyEnvelopeIdentity(*state.Replacement.PreviousProtection, source.Protection) ||
-		!samePrivacyEnvelopeIdentity(*state.Protection, source.Protection) {
+		!reflect.DeepEqual(*state.Replacement.PreviousProtection, source.Protection) ||
+		!reflect.DeepEqual(*state.Protection, source.Protection) {
 		return nil, errors.New("protected replacement source identity changed before Privacy Envelope preparation")
 	}
 
@@ -101,9 +101,59 @@ func prepareProtectedTunReplacement(
 
 	lifecycle := &privacyEnvelopeLifecycle{store: store, executor: executor}
 	if err := lifecycle.PrepareReplacement(ctx, targetPlan); err != nil {
+		// The caller's data-plane rollback starts only after preparation.
+		// Replace or Verify may already have left durable widening intent.
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), tunRollbackCleanupTimeout)
+		defer cancel()
+		if cleanupErr := reconcileFailedReplacementPreparation(cleanupCtx, lifecycle, state, tx, targetPlan); cleanupErr != nil {
+			return nil, protectedReplacementCleanupError{cause: errors.Join(err, cleanupErr)}
+		}
 		return nil, err
 	}
 	return lifecycle, nil
+}
+
+func reconcileFailedReplacementPreparation(
+	ctx context.Context,
+	lifecycle *privacyEnvelopeLifecycle,
+	before networkSessionState,
+	source txstate.Transaction,
+	target planner.TunPlan,
+) error {
+	current, exists, err := lifecycle.store.Load()
+	if err != nil {
+		return fmt.Errorf("reload failed replacement preparation: %w", err)
+	}
+	if reflect.DeepEqual(current, before) {
+		return nil // No widening intent was persisted.
+	}
+
+	// Only the exact arming transition computed for this attempt can be
+	// undone here. A changed intent, epoch, request or transaction belongs
+	// to its own lifecycle, even if it uses the same table.
+	expected := cloneNetworkSessionState(before)
+	next := expected.Protection
+	next.State = networkSessionProtectionArming
+	if target.EgressMark != 0 {
+		next.PreviousEgressMarks = before.Protection.EgressMarks
+		next.EgressMarks, err = normalizePrivacyEnvelopeEgressMarks(append(next.EgressMarks, target.EgressMark))
+	} else {
+		next.PreviousBootstrapIPv4 = before.Protection.BootstrapIPv4
+		next.BootstrapIPv4, err = normalizePrivacyEnvelopeBootstrapIPv4(append(next.BootstrapIPv4, tunRuntimeServerAddress(target)))
+	}
+	if err != nil || !exists || !reflect.DeepEqual(current, expected) {
+		return errors.New("failed replacement no longer matches the exact widening intent")
+	}
+	tx, _, err := (txstate.TransactionStore{RuntimeDir: lifecycle.store.runtimeDir}).Load(source.ID)
+	if err != nil || !reflect.DeepEqual(tx, source) {
+		return errors.New("failed replacement source transaction changed during preparation")
+	}
+	previousPlan, err := privacyEnvelopePlanFromAuthority(*before.Protection)
+	if err != nil {
+		return err
+	}
+	_, _, err = reconcileLiveProtectedReplacement(ctx, lifecycle.store, current, previousPlan, lifecycle.executor)
+	return err
 }
 
 func productionProtectedTunReplacementLifecycle(

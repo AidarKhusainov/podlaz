@@ -79,9 +79,6 @@ func (p privacyEnvelopeLifecycle) Arm(ctx context.Context, tunPlan planner.TunPl
 	return nil
 }
 
-// PrepareReplacement widens an already verified session barrier to the exact
-// union of the old and target bootstrap endpoints before the old Data Plane
-// Generation is allowed to tear down. The nftables swap is one atomic batch.
 func (p privacyEnvelopeLifecycle) armMarked(ctx context.Context, state networkSessionState, tunPlan planner.TunPlan) error {
 	target, err := normalizePrivacyEnvelopeEgressMarks([]uint32{tunPlan.EgressMark})
 	if err != nil {
@@ -135,7 +132,7 @@ func (p privacyEnvelopeLifecycle) prepareMarkedReplacement(ctx context.Context, 
 		return err
 	}
 	if reflect.DeepEqual(union, state.Protection.EgressMarks) {
-		return nil
+		return p.verifyUnchangedReplacement(ctx, *state.Protection)
 	}
 	if err := p.replaceMarkedProtection(ctx, *state.Protection, union, state.Protection.EgressMarks); err != nil {
 		return fmt.Errorf("widen marked privacy envelope for protected replacement: %w", err)
@@ -168,6 +165,21 @@ func (p privacyEnvelopeLifecycle) replaceMarkedProtection(ctx context.Context, c
 	return nil
 }
 
+// An unchanged allow-set skips the atomic swap, which normally proves the
+// live source composition. Require that proof before handing off the TUN.
+func (p privacyEnvelopeLifecycle) verifyUnchangedReplacement(ctx context.Context, source networkSessionProtection) error {
+	plan, err := privacyEnvelopePlanFromAuthority(source)
+	if err == nil {
+		err = p.executor.Verify(ctx, plan)
+	}
+	if err != nil {
+		return unverifiedReplacementProtectionError{cause: err}
+	}
+	return nil
+}
+
+// PrepareReplacement verifies the live barrier and widens it when needed
+// before the old data plane can be torn down.
 func (p privacyEnvelopeLifecycle) PrepareReplacement(ctx context.Context, tunPlan planner.TunPlan) error {
 	if p.executor == nil {
 		return errors.New("privacy envelope lifecycle has no executor")
@@ -200,7 +212,7 @@ func (p privacyEnvelopeLifecycle) PrepareReplacement(ctx context.Context, tunPla
 		return err
 	}
 	if reflect.DeepEqual(union, state.Protection.BootstrapIPv4) {
-		return nil
+		return p.verifyUnchangedReplacement(ctx, *state.Protection)
 	}
 	if err := p.replaceProtection(ctx, *state.Protection, union, state.Protection.BootstrapIPv4); err != nil {
 		return fmt.Errorf("widen privacy envelope for protected replacement: %w", err)

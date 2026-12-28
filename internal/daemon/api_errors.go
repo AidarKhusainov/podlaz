@@ -68,12 +68,12 @@ func daemonAPIInternal(err error) error {
 }
 
 func daemonAPIHTTPStatusCode(err error) int {
-	// Exact protected cleanup failure dominates any original preflight
-	// conflict. Reporting 409 could incorrectly suggest a safe retry while
-	// rollback authority remains unresolved.
+	// A failed protection check or incomplete rollback takes precedence
+	// over a conflict that could otherwise suggest a safe retry.
+	var unverified unverifiedReplacementProtectionError
 	var cleanup protectedReplacementCleanupError
 	var restore protectedPreviousGenerationRestoreError
-	if errors.As(err, &cleanup) || errors.As(err, &restore) {
+	if errors.As(err, &unverified) || errors.As(err, &cleanup) || errors.As(err, &restore) {
 		return http.StatusServiceUnavailable
 	}
 	var ownership *netexecutor.DefaultDNSOwnershipError

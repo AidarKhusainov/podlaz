@@ -9,6 +9,15 @@ import (
 	"github.com/AidarKhusainov/podlaz/internal/api"
 )
 
+// The original barrier could not be verified before any replacement mutation.
+type unverifiedReplacementProtectionError struct{ cause error }
+
+func (e unverifiedReplacementProtectionError) Error() string {
+	return "Unable to switch VPN profiles. Podlaz could not verify the existing VPN protection. Run podlaz status and podlaz debug doctor --tun."
+}
+
+func (e unverifiedReplacementProtectionError) Unwrap() error { return e.cause }
+
 // A failed exact rollback must not be mistaken for a restored session.
 type protectedReplacementCleanupError struct{ cause error }
 
@@ -20,13 +29,28 @@ func (e protectedReplacementCleanupError) Unwrap() error { return e.cause }
 
 // A transaction rollback can converge while the previous generation fails
 // to reconnect or reverify. Never present that as successful restoration.
-type protectedPreviousGenerationRestoreError struct{ cause error }
+type protectedPreviousGenerationRestoreError struct {
+	candidate error
+	restore   error
+}
 
 func (e protectedPreviousGenerationRestoreError) Error() string {
 	return "Unable to finish VPN profile switching: the previous session's data plane could not be verified after rollback. Protection may remain armed; the connection is recovery-required. Run podlaz status, podlaz debug doctor --tun and podlaz debug recover."
 }
 
-func (e protectedPreviousGenerationRestoreError) Unwrap() error { return e.cause }
+func (e protectedPreviousGenerationRestoreError) Unwrap() []error {
+	return []error{e.candidate, e.restore}
+}
+
+// Keep the candidate's public failure and classification unchanged. Explicit
+// shutdown can interrupt restoration without causing a second failure.
+type replacementCandidateError struct {
+	cause    error
+	restored bool
+}
+
+func (e replacementCandidateError) Error() string { return e.cause.Error() }
+func (e replacementCandidateError) Unwrap() error { return e.cause }
 
 // Restoring a previous generation executes full-TUN connectivity verification,
 // potentially twice. It needs a separate bounded budget from rollback.
@@ -41,9 +65,9 @@ const protectedPreviousGenerationRestoreTimeout = 2 * time.Minute
 // Registration and explicit-stop cancellation share continuationMu. This closes
 // the check-then-start race where shutdown could declare terminal intent after a
 // restore eligibility check but before Connect(previous) actually began.
-func (l *networkSessionLifecycle) restorePreviousDataPlane(ctx context.Context, previous api.ConnectRequest) error {
+func (l *networkSessionLifecycle) restorePreviousDataPlane(ctx context.Context, previous api.ConnectRequest) (bool, error) {
 	if l == nil || l.lifecycle == nil {
-		return errors.New("restore previous data plane requires a lifecycle service")
+		return false, errors.New("restore previous data plane requires a lifecycle service")
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -54,7 +78,7 @@ func (l *networkSessionLifecycle) restorePreviousDataPlane(ctx context.Context, 
 	if l.explicitStop {
 		l.continuationMu.Unlock()
 		cancel()
-		return nil
+		return false, nil
 	}
 	l.restoreGeneration++
 	generation := l.restoreGeneration
@@ -82,14 +106,14 @@ func (l *networkSessionLifecycle) restorePreviousDataPlane(ctx context.Context, 
 	l.continuationMu.Unlock()
 
 	if restoreErr == nil {
-		return nil
+		return !stopped, nil
 	}
 	if stopped && errors.Is(restoreErr, context.Canceled) {
 		// Explicit stop owns the terminal teardown from this point. Do not turn
 		// its intentional cancellation into a second replacement failure.
-		return nil
+		return false, nil
 	}
-	return fmt.Errorf("restore previous data plane after failed replacement: %w", restoreErr)
+	return false, fmt.Errorf("restore previous data plane after failed replacement: %w", restoreErr)
 }
 
 func (l *networkSessionLifecycle) cancelPreviousDataPlaneRestoreLocked() {

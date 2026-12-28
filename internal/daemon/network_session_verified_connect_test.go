@@ -420,6 +420,8 @@ type previousReconnectFailureSpy struct {
 	store       networkSessionStateStore
 	target      string
 	targetCause error
+	preflight   bool
+	restored    api.ConnectRequest
 	restoreErr  error
 	calls       []string
 }
@@ -427,6 +429,9 @@ type previousReconnectFailureSpy struct {
 func (s *previousReconnectFailureSpy) Connect(_ context.Context, req api.ConnectRequest) (api.LifecycleResponse, error) {
 	s.calls = append(s.calls, req.Profile.ID)
 	if req.Profile.ID == s.target {
+		if s.preflight {
+			return api.LifecycleResponse{}, withTunFailurePhase("preflight", "", "not-started", s.targetCause)
+		}
 		// Simulate inner exact transaction/barrier restoration before the
 		// outer lifecycle independently reconnects the previous data plane.
 		if err := s.store.RestoreReplacement(); err != nil {
@@ -434,11 +439,62 @@ func (s *previousReconnectFailureSpy) Connect(_ context.Context, req api.Connect
 		}
 		return api.LifecycleResponse{}, withTunFailurePhase("connectivity-verify", "tx-target", "completed", s.targetCause)
 	}
+	s.restored = req
 	return api.LifecycleResponse{}, s.restoreErr
 }
 
 func (s *previousReconnectFailureSpy) Disconnect(context.Context) (api.LifecycleResponse, error) {
 	return api.LifecycleResponse{}, nil
+}
+
+func TestRestoringProtectedSessionDoesNotReplayItsOriginalHandoff(t *testing.T) {
+	for _, stage := range []string{"preflight", "rolled-back"} {
+		t.Run(stage, func(t *testing.T) {
+			continuation := newNetworkSessionContinuationStore(t.TempDir(), fixedBootID("boot-a"))
+			previous := testContinuationRequest()
+			previous.Handoff = api.HandoffReplacePodlaz
+			store := continuation.stateStore()
+			initial, err := store.BeginOrResume(previous)
+			if err != nil {
+				t.Fatal(err)
+			}
+			protection := testArmedPrivacyProtection()
+			if err := store.SetProtection(&protection); err != nil {
+				t.Fatal(err)
+			}
+			target := previous
+			target.Profile.ID = "candidate"
+			target.Profile.Server = "candidate.example.test"
+			cause := errors.New("candidate rejected")
+			spy := &previousReconnectFailureSpy{
+				store: store, target: target.Profile.ID, targetCause: cause, preflight: stage == "preflight",
+			}
+			if spy.preflight {
+				spy.restoreErr = errConnectionAlreadyActive
+			}
+			lifecycle := newNetworkSessionLifecycle(spy, continuation)
+			lifecycle.verifiedStatus = func(context.Context) api.StatusResponse {
+				return verifiedConnectStatus(previous)
+			}
+			_, err = lifecycle.Connect(context.Background(), target)
+			var candidate replacementCandidateError
+			if !errors.Is(err, cause) || !errors.As(err, &candidate) || !candidate.restored {
+				t.Fatalf("previous generation should be restored and candidate failure preserved: %v", err)
+			}
+			want := previous
+			want.Handoff = api.HandoffBlock
+			state, exists, err := store.Load()
+			if err != nil || !exists || state.SessionID != initial.SessionID || state.Replacement != nil ||
+				!reflect.DeepEqual(state.Protection, &protection) || !reflect.DeepEqual(state.Request, want) ||
+				!reflect.DeepEqual(spy.restored, want) {
+				t.Fatalf("restoration replayed handoff or changed protected authority: persisted=%q restored=%q pending=%t err=%v",
+					state.Request.Handoff, spy.restored.Handoff, state.Replacement != nil, err)
+			}
+			if _, err := lifecycle.Connect(context.Background(), previous); err != nil || len(spy.calls) != 2 {
+				t.Fatalf("verified previous generation must remain a no-op after rollback: calls=%d err=%v", len(spy.calls), err)
+			}
+		})
+	}
 }
 
 func TestPreviousProtectedGenerationFailureAfterRollbackIsRecoveryRequired(t *testing.T) {

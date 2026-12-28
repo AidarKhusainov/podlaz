@@ -18,6 +18,11 @@ func TestTunLifecycleFailureClassificationUsesStableTaxonomy(t *testing.T) {
 	}{
 		{name: "network apply", phase: "network-apply", cause: errors.New("apply failed"), want: tundiag.ClassNetworkApplyFailure},
 		{name: "network verify", phase: "network-verify", cause: errors.New("verify failed"), want: tundiag.ClassNetworkVerifyFailure},
+		{name: "initial route", phase: "route-verify", cause: newTunVerificationError("route", "route failed", errors.New("unavailable")), want: tundiag.ClassRouteFailure},
+		{name: "resolved address route", phase: "dns-route-verify", cause: newTunVerificationError("dns-route", "wrong uplink", errors.New("unavailable")), want: tundiag.ClassRouteFailure},
+		{name: "TCP reachability", phase: "tcp-verify", cause: newTunVerificationError("tcp", "TCP failed", errors.New("refused")), want: tundiag.ClassNetworkVerifyFailure},
+		{name: "TCP timeout", phase: "tcp-verify", cause: newTunVerificationError("tcp", "TCP failed", context.DeadlineExceeded), want: tundiag.ClassTimeout},
+		{name: "untyped route description", phase: "route-verify", cause: errors.New("unknown"), want: tundiag.ClassInternalDiagnosticError},
 		{name: "cancelled", phase: "network-verify", cause: context.Canceled, want: tundiag.ClassCancelled},
 		{name: "timeout", phase: "network-verify", cause: context.DeadlineExceeded, want: tundiag.ClassTimeout},
 		{name: "resolved link not ready", phase: "connectivity-verify", cause: netexecutor.ErrResolvedLinkNotReady, want: tundiag.ClassResolvedLinkNotReady},

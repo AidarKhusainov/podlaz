@@ -12,6 +12,8 @@ type tunFailureDiagnosticSummary struct {
 	PrimaryClassification tundiag.Classification
 	ReportPath            string
 	Persisted             bool
+	record                *tunFailureRecord
+	unavailableReason     string
 }
 
 func (s tunFailureDiagnosticSummary) Empty() bool {
@@ -57,4 +59,18 @@ func tunFailureDiagnosticLogFields(err error) (string, string) {
 		return "", ""
 	}
 	return string(diagnosticErr.summary.PrimaryClassification), diagnosticErr.summary.ReportPath
+}
+
+func tunFailureDiagnosticStatus(err error) string {
+	var diagnosticErr tunFailureDiagnosticError
+	if errors.As(err, &diagnosticErr) {
+		summary := diagnosticErr.summary
+		if summary.Persisted && summary.ReportPath != "" {
+			return "saved"
+		}
+		if summary.unavailableReason != "" {
+			return summary.unavailableReason
+		}
+	}
+	return "unavailable"
 }

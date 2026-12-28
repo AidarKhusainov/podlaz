@@ -138,7 +138,7 @@ wait_for_verified_tun_status() {
 # DNS/HTTPS probes and separately proves that the active lifecycle remains
 # verified after the read-only diagnostic completes.
 run_tun_diagnostic_command() {
-  run_installed_podlaz_bounded "${PODLAZ_E2E_TUN_DIAGNOSTIC_TIMEOUT_SECONDS:-90}" doctor --tun
+  run_installed_podlaz_bounded "${PODLAZ_E2E_TUN_DIAGNOSTIC_TIMEOUT_SECONDS:-90}" debug doctor --tun
 }
 
 run_bounded_tun_diagnostic() {

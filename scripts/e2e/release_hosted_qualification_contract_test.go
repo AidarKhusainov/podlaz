@@ -78,6 +78,14 @@ func TestReleaseRequiresEverySupportedProtocolOnExactPackagedTUN(t *testing.T) {
 		t.Fatal("release synthetic TUN job not found")
 	}
 	job := workflow[start:end]
+	// Both the installed scenario and its public verdict validator must
+	// require transition evidence from the exact VLESS release package.
+	const transitions = "PODLAZ_E2E_PROFILE_TRANSITIONS:"
+	settings, _, ok := strings.Cut(job, "    steps:\n")
+	if !ok || !strings.Contains(settings, "\n      "+transitions+" ${{ matrix.protocol == 'vless' && 'true' || 'false' }}\n") ||
+		strings.Count(job, transitions) != 1 {
+		t.Fatal("release profile transitions must be enabled only for VLESS at job scope, without step overrides")
+	}
 	for _, expected := range []string{
 		"fail-fast: false",
 		"protocol: [vless, vmess, trojan, shadowsocks, hysteria2]",
