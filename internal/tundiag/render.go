@@ -79,6 +79,9 @@ func RenderHuman(report Report, verbose bool) string {
 		if probe.Classification != "" && probe.Status != ProbePass {
 			fmt.Fprintf(&b, "  %s", probe.Classification)
 		}
+		if probe.Layer == LayerIPv6 && probe.Evidence.IPv6 != nil {
+			fmt.Fprintf(&b, "  %s", probe.Evidence.IPv6.State)
+		}
 		b.WriteByte('\n')
 		if probe.Status == ProbeSkipped && probe.DependencyReason != "" {
 			fmt.Fprintf(&b, "           skipped: %s\n", probe.DependencyReason)

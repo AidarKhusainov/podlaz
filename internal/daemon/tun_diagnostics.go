@@ -29,6 +29,8 @@ type tunDiagnosticInput struct {
 	metadataError  string
 	failurePhase   string
 	rollbackStatus string
+
+	directIPv6Blocked func(context.Context, string, string) bool
 }
 
 func (m *XrayManager) TunDiagnostics(ctx context.Context) tundiag.Report {
@@ -79,8 +81,13 @@ func (m *XrayManager) TunDiagnostics(ctx context.Context) tundiag.Report {
 	serverEndpoint, serverName := tunDiagnosticServerMetadata(transaction)
 	snapshot := m.collectTunSnapshot(ctx, tunSnapshotOptionsForState(state))
 	return m.runAndPersistTunDiagnostics(ctx, tunDiagnosticInput{
-		state: state, coreRunning: coreRunning, plan: plan, snapshot: snapshot,
-		serverEndpoint: serverEndpoint, serverName: serverName,
+		state:             state,
+		coreRunning:       coreRunning,
+		plan:              plan,
+		snapshot:          snapshot,
+		serverEndpoint:    serverEndpoint,
+		serverName:        serverName,
+		directIPv6Blocked: m.directIPv6Blocked,
 	})
 }
 

@@ -66,6 +66,8 @@ if [[ "${PODLAZ_E2E_PROFILE_TRANSITIONS}" == true ]]; then
     transition.a_to_b
     transition.b_to_a
     transition.failed_switch_restored
+    transition.resolver_restarted
+    transition.fresh_failure_reconnected
     transition.lost_response_committed
     transition.restart_restored
     transition.selection_preserved
@@ -1326,11 +1328,75 @@ qualify_lost_lifecycle_response() {
   record_evidence transition.lost_response_committed pass
 }
 
+assert_transition_traffic() {
+  guest_exec resolvectl flush-caches
+  guest_exec timeout 20 getent ahostsv4 example.com >/dev/null
+  guest_exec timeout 30 curl -4 -fsS -o /dev/null https://example.com/
+}
+
+assert_rejected_profile() {
+  local selector="$1" restore="$2" cursor previous rc=0
+  cursor="$(guest_exec journalctl -u podlazd.service -n 1 --no-pager -o json | jq -er '.__CURSOR')"
+  previous="$(guest_exec jq -er '.generated_at' /run/podlaz/diagnostics/tun-last.json)"
+  [[ -n "${cursor}" && -n "${previous}" ]] || return 1
+  run_guest_user /usr/bin/podlaz connect "${selector}" >"${PRIVATE_ROOT}/rejected-${restore}.stdout" 2>"${PRIVATE_ROOT}/rejected-${restore}.stderr" || rc=$?
+  (( rc != 0 )) || return 1
+  ! grep -Fx 'Connected' "${PRIVATE_ROOT}/rejected-${restore}.stdout" >/dev/null || return 1
+  grep -F 'rolled back' "${PRIVATE_ROOT}/rejected-${restore}.stderr" >/dev/null
+  guest_exec journalctl --sync
+  guest_exec python3 /workspace/scripts/e2e/lib/tun_connect_failure.py "${cursor}" "${previous}" "${restore}"
+}
+
+qualify_resolver_restart() {
+  local profile="$1" session="$2" table="$3"
+  mark_failure fixture transition.resolver_restart
+  # Hold the replacement service before it acquires its bus name. A verified
+  # sample from before this guest-only fault cannot qualify recovery.
+  guest_exec /bin/bash -euo pipefail <<'RESOLVER'
+unit=systemd-resolved.service
+dropin=/run/systemd/system/systemd-resolved.service.d/99-podlaz-qualification.conf
+hold=/run/podlaz-resolver-hold
+before="$(systemctl show -p InvocationID --value "${unit}")"
+[[ -n "${before}" ]]
+install -d -m 0755 "$(dirname "${dropin}")"
+trap 'rm -f -- "${hold}" "${dropin}"; systemctl daemon-reload' EXIT
+touch "${hold}"
+cat >"${dropin}" <<'CONF'
+[Service]
+ExecStartPre=/usr/bin/timeout 45 /bin/sh -c 'while test -e /run/podlaz-resolver-hold; do sleep 0.1; done'
+CONF
+systemctl daemon-reload
+systemctl restart --no-block "${unit}"
+timeout 20 /bin/bash -ec 'until [[ "$(systemctl show -p SubState --value systemd-resolved.service)" == start-pre ]]; do sleep 0.1; done'
+# The daemon must withdraw verified health while the resolver is down,
+# retaining the active TUN and its protection.
+observed=false
+for attempt in $(seq 1 50); do
+  if curl -fsS --max-time 3 --unix-socket /run/podlaz/podlazd.sock http://localhost/v1/status |
+      jq -e '.connection == "active" and .mode == "tun" and (.tun_health.state == "revalidating" or .tun_health.state == "degraded")' >/dev/null; then
+    observed=true
+    break
+  fi
+  sleep 0.1
+done
+[[ "${observed}" == true && "$(systemctl show -p SubState --value "${unit}")" == start-pre ]]
+rm -f -- "${hold}"
+timeout 30 /bin/bash -ec 'until systemctl is-active --quiet systemd-resolved.service; do sleep 0.1; done'
+after="$(systemctl show -p InvocationID --value "${unit}")"
+[[ -n "${after}" && "${after}" != "${before}" ]]
+RESOLVER
+  mark_failure product transition.resolver_restarted
+  assert_transition_verified_active "${profile}" "${session}" "${table}"
+  guest_exec timeout 20 resolvectl --cache=no --interface=podlaz0 -4 query example.com >/dev/null
+  assert_transition_traffic
+  record_evidence transition.resolver_restarted pass
+}
+
 qualify_profile_transitions() {
   [[ "${PODLAZ_E2E_PROFILE_TRANSITIONS}" == true ]] || return 0
   [[ "${PODLAZ_E2E_SYNTHETIC_PROTOCOL}" == vless && "${PODLAZ_E2E_GUEST_SUITE}" == noble ]] || return 1
 
-  local first_selector second_selector rejected_selector first_id second_id rejected_id
+  local first_selector second_selector rejected_selector first_id second_id
   local session_id table_id tx_a tx_b tx_stable first_hash current_hash first_pid second_pid
 
   first_selector="$(guest_exec cat "${GUEST_PRIVATE}/profile-selector")"
@@ -1349,6 +1415,8 @@ qualify_profile_transitions() {
   rejected_selector="$(sed -n 's/^Profile: //p' "${PRIVATE_ROOT}/rejected-import.stdout" | head -n1)"
   [[ -n "${first_selector}" && -n "${second_selector}" && -n "${rejected_selector}" ]] || return 1
   run_guest_user /usr/bin/podlaz profile list >"${PRIVATE_ROOT}/profile-list.stdout" 2>"${PRIVATE_ROOT}/profile-list.stderr"
+  second_id="$(run_guest_user /usr/bin/podlaz profile show "${second_selector}" | sed -n 's/^ID: //p')"
+  [[ -n "${second_id}" && "${second_id}" != "${first_id}" ]] || return 1
   record_evidence transition.second_profile pass
 
   mark_failure product transition.repeated_connect
@@ -1373,12 +1441,10 @@ qualify_profile_transitions() {
   mark_failure product transition.a_to_b
   run_guest_user /usr/bin/podlaz connect "${second_selector}" >"${PRIVATE_ROOT}/a-to-b.stdout" 2>"${PRIVATE_ROOT}/a-to-b.stderr"
   wait_guest_status verified-active 150
-  second_id="$(guest_exec jq -er '.profile_id' "${GUEST_PRIVATE}/status.json")"
   tx_b="$(guest_exec jq -er '.active_transaction_id' "${GUEST_PRIVATE}/status.json")"
   [[ "${second_id}" != "${first_id}" && "${tx_b}" != "${tx_a}" ]] || return 1
   assert_transition_verified_active "${second_id}" "${session_id}" "${table_id}"
-  guest_exec timeout 20 getent ahostsv4 example.com >/dev/null
-  guest_exec timeout 30 curl -4 -fsS -o /dev/null https://example.com/
+  assert_transition_traffic
   record_evidence transition.a_to_b pass
 
   mark_failure product transition.b_to_a
@@ -1386,18 +1452,16 @@ qualify_profile_transitions() {
   run_guest_user /usr/bin/podlaz connect >"${PRIVATE_ROOT}/b-to-a.stdout" 2>"${PRIVATE_ROOT}/b-to-a.stderr"
   assert_transition_verified_active "${first_id}" "${session_id}" "${table_id}"
   [[ "$(guest_exec jq -er '.active_transaction_id' "${GUEST_PRIVATE}/status.json")" != "${tx_b}" ]] || return 1
+  assert_transition_traffic
   record_evidence transition.b_to_a pass
   record_evidence transition.selection_preserved pass
 
   mark_failure product transition.failed_switch_restored
   # A distinct valid VLESS profile with an unrecognized identity must fail
   # connectivity verification, then reconnect A behind the retained envelope.
-  set +e
-  run_guest_user /usr/bin/podlaz connect "${rejected_selector}" >"${PRIVATE_ROOT}/rejected-connect.stdout" 2>"${PRIVATE_ROOT}/rejected-connect.stderr"
-  local rejected_rc=$?
-  set -e
-  (( rejected_rc != 0 )) || return 1
+  assert_rejected_profile "${rejected_selector}" completed
   assert_transition_verified_active "${first_id}" "${session_id}" "${table_id}"
+  assert_transition_traffic
   record_evidence transition.failed_switch_restored pass
 
   qualify_lost_lifecycle_response "${first_selector}" "${second_selector}" "${second_id}" "${session_id}" "${table_id}"
@@ -1407,6 +1471,23 @@ qualify_profile_transitions() {
   guest_exec systemctl restart podlazd.service
   assert_transition_verified_active "${first_id}" "${session_id}" "${table_id}"
   record_evidence transition.restart_restored pass
+  qualify_resolver_restart "${first_id}" "${session_id}" "${table_id}"
+
+  mark_failure product transition.fresh_failure_reconnected
+  run_guest_user /usr/bin/podlaz disconnect >"${PRIVATE_ROOT}/before-fresh-failure.stdout"
+  wait_guest_status clean-inactive 80
+  assert_terminal_authority_clean
+  assert_rejected_profile "${rejected_selector}" none
+  wait_guest_status failed-connect-inactive 80
+  assert_terminal_authority_clean
+  assert_guest_network_baseline_restored
+  # The failed one-shot selection must leave A selected and immediately usable.
+  run_guest_user /usr/bin/podlaz connect >"${PRIVATE_ROOT}/after-fresh-failure.stdout" 2>"${PRIVATE_ROOT}/after-fresh-failure.stderr"
+  wait_guest_status verified-active 150
+  [[ "$(guest_exec jq -er '.profile_id' "${GUEST_PRIVATE}/status.json")" == "${first_id}" ]] || return 1
+  assert_verified_active_authority
+  assert_transition_traffic
+  record_evidence transition.fresh_failure_reconnected pass
 }
 
 qualify_systemd259_active_resolved() {

@@ -48,8 +48,8 @@ func TestFinalizeDoesNotInferPMTUFromGenericHTTPFailureAndTimeout(t *testing.T) 
 func TestFinalizeRequiresTwoAcceptedBodyTransportFailuresForPMTU(t *testing.T) {
 	report := Finalize(Report{Probes: []ProbeResult{
 		{ID: "https-small", Layer: LayerHTTPS, Status: ProbePass},
-		{ID: "pmtu-one", Layer: LayerPMTU, Status: ProbeFail, Classification: ClassTimeout, Evidence: Evidence{HTTP: &HTTPEvidence{StatusCode: 200, ResponseAccepted: true, FailurePhase: "body_timeout"}}},
-		{ID: "pmtu-two", Layer: LayerPMTU, Status: ProbeFail, Classification: ClassHTTPSFailure, Evidence: Evidence{HTTP: &HTTPEvidence{StatusCode: 206, ResponseAccepted: true, FailurePhase: "body_transport"}}},
+		{ID: "pmtu-cloudflare-16k", Layer: LayerPMTU, Status: ProbeFail, Classification: ClassTimeout, Evidence: Evidence{HTTP: &HTTPEvidence{StatusCode: 200, ResponseAccepted: true, FailurePhase: "body_timeout"}}},
+		{ID: "pmtu-hetzner-16k", Layer: LayerPMTU, Status: ProbeFail, Classification: ClassHTTPSFailure, Evidence: Evidence{HTTP: &HTTPEvidence{StatusCode: 206, ResponseAccepted: true, FailurePhase: "body_transport"}}},
 	}})
 	if report.Status != StatusUnhealthy || report.PrimaryClassification != ClassLikelyPMTUBlackhole {
 		t.Fatalf("unexpected PMTU corroboration: %#v", report)

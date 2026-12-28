@@ -293,6 +293,19 @@ func (e ResolvedDNSExecutor) verifyResolvedDNSOnce(ctx context.Context, link str
 	if ownershipErr != nil {
 		return ownershipErr
 	}
+	return verifyResolvedDNSLinks(links, link, plan)
+}
+
+// CheckResolvedDNSSnapshot applies the same ownership and composition checks
+// as live verification without polling, executing commands, or changing DNS.
+func CheckResolvedDNSSnapshot(dns netsnapshot.DNS, plan planner.TunDNSPlan) error {
+	if err := CheckDefaultDNSOwnershipSnapshot(dns, plan.TargetLink); err != nil {
+		return err
+	}
+	return verifyResolvedDNSLinks(dns.ResolvedLinks, plan.TargetLink, plan)
+}
+
+func verifyResolvedDNSLinks(links []netsnapshot.ResolvedLink, link string, plan planner.TunDNSPlan) error {
 	targetLinks := findResolvedLinks(links, link)
 	if len(targetLinks) == 0 {
 		return newResolvedDNSVerifyError(link, true, "link status not found")
