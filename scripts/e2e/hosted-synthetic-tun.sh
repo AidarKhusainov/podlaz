@@ -72,6 +72,7 @@ if [[ "${PODLAZ_E2E_PROFILE_TRANSITIONS}" == true ]]; then
     transition.distinct_failure_restored
     transition.direct_egress_blocked
     transition.resolver_restarted
+    transition.scoped_dns_rollback
     transition.fresh_failure_reconnected
     transition.lost_response_committed
     transition.restart_restored
@@ -1418,6 +1419,45 @@ assert_rejected_profile() {
   guest_exec python3 /workspace/scripts/e2e/lib/tun_connect_failure.py "${cursor}" "${previous}" "${restore}"
 }
 
+qualify_scoped_dns_rollback() {
+  local selector="$1" profile="$2" resolver_pid resolver_uid
+  # Keep the daemon's TCP/53 probe intact. Only suppress DNS sockets
+  # belonging to the guest resolver on the TUN of the previously healthy B.
+  mark_failure fixture transition.dns_fault
+  resolver_pid="$(guest_exec systemctl show -p MainPID --value systemd-resolved.service)"
+  [[ "${resolver_pid}" =~ ^[1-9][0-9]*$ ]] || return 1
+  resolver_uid="$(guest_exec cat "/proc/${resolver_pid}/status" | awk '/^Uid:/ {print $3}')"
+  [[ "${resolver_uid}" =~ ^[1-9][0-9]*$ && "${resolver_uid}" == "$(guest_exec id -u systemd-resolve)" ]] || return 1
+  guest_exec nft create table ip pzsynt_dns_fault
+  guest_exec nft 'add chain ip pzsynt_dns_fault output { type filter hook output priority 10; }'
+  guest_exec nft "add rule ip pzsynt_dns_fault output oifname \"podlaz0\" meta skuid ${resolver_uid} meta l4proto { tcp, udp } th dport 53 counter drop"
+  mark_failure product transition.scoped_dns_rollback
+  assert_rejected_profile "${selector}" none
+  guest_exec jq -e '
+    .failure_phase == "resolved-link-query-verify" and
+    any(.probes[]; .id == "lifecycle-failure-connectivity-verify" and .status == "fail" and
+        .duration_ms > 0 and (.failure_phase == "command-timeout" or .failure_phase == "command-failure"))
+  ' /run/podlaz/diagnostics/tun-last.json >/dev/null
+  guest_exec nft -j list chain ip pzsynt_dns_fault output |
+    jq -e '[.nftables[] | .rule.expr[]? | .counter.packets? // empty] | length == 1 and .[0] > 0' >/dev/null
+  guest_exec nft delete table ip pzsynt_dns_fault
+  wait_guest_status failed-connect-inactive 80
+  assert_terminal_authority_clean
+  assert_guest_network_baseline_restored
+
+  # The first command after cleanup must work on the identical profile.
+  run_guest_user /usr/bin/podlaz connect "${selector}" >"${PRIVATE_ROOT}/retry-b.stdout" 2>"${PRIVATE_ROOT}/retry-b.stderr"
+  wait_guest_status verified-active 150
+  [[ "$(guest_exec jq -er '.profile_id' "${GUEST_PRIVATE}/status.json")" == "${profile}" ]] || return 1
+  assert_verified_active_authority
+  assert_transition_traffic
+  run_guest_user /usr/bin/podlaz disconnect >"${PRIVATE_ROOT}/after-retry-b.stdout"
+  wait_guest_status clean-inactive 80
+  assert_terminal_authority_clean
+  assert_guest_network_baseline_restored
+  record_evidence transition.scoped_dns_rollback pass
+}
+
 qualify_resolver_restart() {
   local profile="$1" session="$2" table="$3"
   mark_failure fixture transition.resolver_restart
@@ -1564,6 +1604,8 @@ qualify_profile_transitions() {
   run_guest_user python3 "${TRANSITION_PROBE}" "${GUEST_IF}" "${TRANSITION_PROBE_IP}" control
   assert_transition_counters control
   record_evidence transition.direct_egress_blocked pass
+
+  qualify_scoped_dns_rollback "${second_selector}" "${second_id}"
 
   mark_failure product transition.fresh_failure_reconnected
   assert_rejected_profile "${rejected_b_selector}" none

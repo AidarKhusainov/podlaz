@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 
 	"github.com/AidarKhusainov/podlaz/internal/api"
 	"github.com/AidarKhusainov/podlaz/internal/network/planner"
@@ -25,7 +26,17 @@ func (l tunRevalidationLifecycle) Connect(ctx context.Context, request api.Conne
 
 	response, err := l.lifecycle.Connect(ctx, request)
 	if err != nil {
-		if l.runtime != nil && request.Mode == planner.ModeTun {
+		if l.runtime == nil || request.Mode != planner.ModeTun {
+			return response, err
+		}
+		var unverified unverifiedReplacementProtectionError
+		var incomplete protectedReplacementCleanupError
+		if errors.As(err, &unverified) || errors.As(err, &incomplete) {
+			// Keep revalidating until a fresh observation proves live protection.
+			if l.schedule != nil {
+				l.schedule(tunRevalidationTriggerSourceResync)
+			}
+		} else {
 			l.runtime.restoreHealth(previousHealth)
 		}
 		return response, err

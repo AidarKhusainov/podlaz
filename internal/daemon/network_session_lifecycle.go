@@ -114,6 +114,12 @@ func (l *networkSessionLifecycle) Connect(ctx context.Context, request api.Conne
 		return response, errors.Join(connectErr, restoreErr)
 	}
 	if replacementAttempt {
+		// A failed live check before handoff releases the reservation above.
+		// It cannot authorize starting a core behind an unverified barrier.
+		var unverified unverifiedReplacementProtectionError
+		if errors.As(connectErr, &unverified) {
+			return response, connectErr
+		}
 		restored, restoreErr := l.restorePreviousDataPlane(ctx, previous)
 		if restoreErr != nil {
 			return response, protectedPreviousGenerationRestoreError{candidate: connectErr, restore: restoreErr}

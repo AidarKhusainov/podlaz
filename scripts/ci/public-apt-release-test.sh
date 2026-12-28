@@ -10,7 +10,12 @@ export GH_REPO=example/podlaz
 gh() {
   case "$1 $2" in
     "release view") printf '%s\n' v1.2.3 ;;
-    "api repos/example/podlaz/git/ref/tags/v1.2.3") printf '%040d\n' 42 ;;
+    # An annotated tag object and its underlying commit have distinct IDs.
+    "api repos/example/podlaz/git/ref/tags/v1.2.3") printf '%040d\n' 43 ;;
+    "api repos/example/podlaz/commits/refs/tags/v1.2.3")
+      [[ "$3" == --jq && "$4" == .sha ]] || return 1
+      printf '%040d\n' 42
+      ;;
     "release download")
       [[ "$3" == v1.2.3 ]] || return 1
       printf '%064d  podlaz_%s_linux_amd64.deb\n' 1 "${ASSET_VERSION:-1.2.3}" >"${RUNNER_TEMP}/SHA256SUMS"

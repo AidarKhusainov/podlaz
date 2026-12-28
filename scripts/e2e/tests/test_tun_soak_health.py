@@ -69,6 +69,22 @@ class TunSoakHealthTests(unittest.TestCase):
                 check=False,
             )
 
+    def test_diagnostic_uses_installed_debug_subcommand_and_configured_timeout(self) -> None:
+        script = textwrap.dedent(
+            f"""
+            set -eu
+            source {str(HEALTH_HELPER)!r}
+            PODLAZ_E2E_TUN_DIAGNOSTIC_TIMEOUT_SECONDS=42
+            run_installed_podlaz_bounded() {{
+              printf '%s\\n' "$@"
+            }}
+            run_tun_diagnostic_command
+            """
+        )
+        result = subprocess.run(["bash", "-c", script], cwd=ROOT, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ["42", "debug", "doctor", "--tun"])
+
     def test_exit_zero_is_bounded_read_only_success(self) -> None:
         result = self.run_probe(exit_code=0)
         self.assertEqual(result.returncode, 0, result.stderr)
