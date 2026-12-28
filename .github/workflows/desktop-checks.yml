@@ -1,42 +1,23 @@
-name: Desktop qualification
+name: Dispatch verified soak target
 on:
   push:
     branches: [verify/desktop-stability]
 permissions:
   contents: read
+  actions: write
 jobs:
-  focused:
+  dispatch:
+    if: github.repository == 'AidarKhusainov/podlaz' && github.run_attempt == 1
     runs-on: ubuntu-24.04
-    timeout-minutes: 18
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
-        with:
-          go-version-file: go.mod
-          cache-dependency-path: go.sum
-      - name: Confirm public release reference
+      - name: Confirm exact fix/desktop-protected-lifecycle target and dispatch soak
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          APT_ENABLED: ${{ vars.PODLAZ_APT_PUBLISH_ENABLED == 'true' }}
+          TARGET: 71c3e8d72ce04880cc1d6da2fd307832bc8d281e
+          BRANCH: fix/desktop-protected-lifecycle
         run: |
-          echo "APT publication enabled: ${APT_ENABLED}"
-          bash scripts/ci/public-apt-release-test.sh
-          bash scripts/ci/public-apt-release.sh
-      - name: Formatting
-        run: |
-          go version
-          gofmt -d internal scripts/e2e
-          test -z "$(gofmt -l .)"
-      - name: Check shell code
-        if: always()
-        run: |
-          bash scripts/e2e/tests/test_tun_package_convergence_cleanup_boundary.sh
-          bash scripts/e2e/tests/test_tun_package_applying_cleanup_boundary.sh
-          shellcheck -x -s bash scripts/ci/public-apt-release*.sh
-          shellcheck -x -s bash -P scripts/e2e -e SC1091,SC2024,SC2034,SC2086,SC2155,SC2317,SC2318 scripts/e2e/public-apt-systemd-guest.sh scripts/e2e/hosted-synthetic-tun.sh
-          bash scripts/ci/install-go-tool.sh actionlint
-          actionlint
-
+          set -euo pipefail
+          test "$(gh api repos/"$GH_REPO"/git/ref/heads/"$BRANCH" --jq .object.sha)" = "$TARGET"
+          gh workflow run hosted-resource-soak.yml --ref "$BRANCH"
