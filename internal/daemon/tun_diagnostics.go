@@ -98,7 +98,7 @@ func (m *XrayManager) runAndPersistTunDiagnostics(ctx context.Context, input tun
 	if input.metadataError != "" {
 		report = appendTunInternalDiagnosticFailure(report, "transaction-metadata", input.metadataError)
 	}
-	report, _ = m.persistTunDiagnosticReport(report)
+	report, _ = m.persistTunDiagnosticReport(report, input.state.TransactionID)
 	return report
 }
 
@@ -114,9 +114,21 @@ func (m *XrayManager) runAndPersistTunFailureDiagnostics(ctx context.Context, in
 	return m.persistTunFailureReport(tundiag.Finalize(report))
 }
 
-func (m *XrayManager) persistTunDiagnosticReport(report tundiag.Report) (tundiag.Report, bool) {
+func (m *XrayManager) persistTunDiagnosticReport(report tundiag.Report, transactionID string) (tundiag.Report, bool) {
 	m.diagnosticMu.Lock()
 	defer m.diagnosticMu.Unlock()
+	// A live doctor can outlast the session it inspected. Check the original
+	// identity (the report already redacts it) before replacing the latest slot.
+	current, _ := m.activeTunRuntimeIdentity()
+	if transactionID == "" || current.TransactionID != transactionID || current.Connection != "active" || current.Mode != planner.ModeTun {
+		report.ReportPath = ""
+		report.Probes = append(report.Probes, tundiag.ProbeResult{
+			ID: "session-changed", Layer: tundiag.LayerSession, Status: tundiag.ProbeFail,
+			Classification: tundiag.ClassSessionMetadataInconsistent,
+			Error:          "TUN session changed during diagnostics. Results were not saved.",
+		})
+		return tundiag.Finalize(report), false
+	}
 	m.latestTunFailure = nil
 	path, err := (tundiag.Store{RuntimeDir: m.runtimeDir()}).Save(report)
 	if err != nil {

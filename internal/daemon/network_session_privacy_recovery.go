@@ -120,6 +120,18 @@ func reconcileProtectedNetworkSessionReplacement(
 		return restoreProtectedReplacementAuthority(store, state)
 	}
 
+	return reconcileLiveProtectedReplacement(ctx, store, state, previousPlan, executor)
+}
+
+// A failed atomic swap can leave either exact composition live. Callers
+// without restart recovery authority must not recreate a missing table.
+func reconcileLiveProtectedReplacement(
+	ctx context.Context,
+	store networkSessionStateStore,
+	state networkSessionState,
+	previousPlan netexecutor.PrivacyEnvelopePlan,
+	executor networkSessionProtectionReplacementRecoveryExecutor,
+) (networkSessionState, bool, error) {
 	candidates, err := replacementRecoveryPlans(state)
 	if err != nil {
 		return state, true, err
