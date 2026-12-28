@@ -1,26 +1,61 @@
-name: Dispatch verified release target
+name: Check published desktop packages
 on:
   push:
     branches: [verify/desktop-stability]
 permissions:
-  contents: write
-  actions: write
+  contents: read
+  attestations: read
 jobs:
-  dispatch:
-    if: github.repository == 'AidarKhusainov/podlaz' && github.run_attempt == 1
+  verify:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 12
     steps:
-      - name: Confirm exact master target and dispatch release
+      - name: Verify the five published assets and provenance
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TARGET: d5ca91303671172af23bc96244ab4fee66c8b79c
-          BRANCH: master
           TAG: v0.2.50
         run: |
           set -euo pipefail
-          test "$(gh api repos/"$GH_REPO"/git/ref/heads/"$BRANCH" --jq .object.sha)" = "$TARGET"
-          gh api --method POST repos/"$GH_REPO"/git/refs -f "ref=refs/tags/$TAG" -f "sha=$TARGET" --silent
-          test "$(gh api repos/"$GH_REPO"/git/ref/tags/"$TAG" --jq .object.sha)" = "$TARGET"
-          gh workflow run release.yml --ref "$TAG" -f "tag=$TAG"
+          test "$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq .object.sha)" = "$TARGET"
+          test "$(gh release view --json tagName --jq .tagName)" = "$TAG"
+          mkdir -p published
+          gh release download "$TAG" --dir published
+          cd published
+          expected=(SHA256SUMS podlaz_0.2.50_linux_{amd64,arm64}.{deb,tar.gz})
+          test "$(find . -maxdepth 1 -type f | wc -l)" = 5
+          test "$(wc -l < SHA256SUMS)" = 4
+          for asset in "${expected[@]}"; do
+            test -s "$asset"
+            gh attestation verify "$asset" -R "$GH_REPO" >/dev/null
+            if [[ "$asset" != SHA256SUMS ]]; then
+              awk -v file="$asset" '$2 == file {n++} END {exit n!=1}' SHA256SUMS
+            fi
+          done
+          sha256sum --strict -c SHA256SUMS
+          sha256sum SHA256SUMS
+          for arch in amd64 arm64; do
+            package="podlaz_0.2.50_linux_$arch.deb"
+            test "$(dpkg-deb --field "$package" Architecture)" = "$arch"
+            test "$(dpkg-deb --field "$package" Version)" = 0.2.50
+          done
+          dpkg-deb -x podlaz_0.2.50_linux_amd64.deb unpacked
+          unpacked/usr/bin/podlaz version | grep -Fx "podlaz version 0.2.50"
+      - name: Observe signed public APT channel independently
+        env:
+          ENABLED: ${{ vars.PODLAZ_APT_PUBLISH_ENABLED == 'true' }}
+        run: |
+          set -euo pipefail
+          echo "APT publication enabled: $ENABLED"
+          base=https://aidarkhusainov.github.io/podlaz/apt
+          fingerprint=7C6F4EF9CDE73501E79CCC63E2F6F280766864C2
+          curl -fsSL --proto '=https' "$base/podlaz-archive-keyring.gpg" -o key.gpg
+          test "$(gpg --batch --show-keys --with-colons key.gpg | awk -F: '$1=="fpr"{print $10;exit}')" = "$fingerprint"
+          sudo install -m 0644 key.gpg /etc/apt/keyrings/podlaz-release-check.gpg
+          printf 'Types: deb\nURIs: %s\nSuites: stable\nComponents: main\nArchitectures: amd64\nSigned-By: /etc/apt/keyrings/podlaz-release-check.gpg %s\n' "$base" "$fingerprint" | sudo tee /etc/apt/sources.list.d/podlaz-release-check.sources >/dev/null
+          sudo apt-get -o Dir::Etc::sourcelist=sources.list.d/podlaz-release-check.sources -o Dir::Etc::sourceparts=- -o APT::Update::Error-Mode=any update
+          apt-cache policy podlaz
+          candidate="$(apt-cache policy podlaz | awk '/Candidate:/ {print $2}')"
+          [[ "$candidate" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]
+          if [[ "$candidate" != 0.2.50 ]]; then echo "::warning::APT candidate $candidate lags GitHub v0.2.50"; fi
