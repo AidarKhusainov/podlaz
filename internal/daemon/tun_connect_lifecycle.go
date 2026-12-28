@@ -74,7 +74,18 @@ func (m *XrayManager) connectTun(ctx context.Context, req api.ConnectRequest) (r
 		return api.LifecycleResponse{}, withTunFailurePhase("handoff", "", "not-started", errConnectionAlreadyActive)
 	}
 
+	sessionStore := newNetworkSessionStateStore(runtimeDir, nil)
+	replacementSource, protectedReplacement, err := m.loadProtectedTunReplacementForRequest(sessionStore, req)
+	if err != nil {
+		return api.LifecycleResponse{}, withTunFailurePhase("handoff", "", "not-started", err)
+	}
 	snapshotOpts := netsnapshot.Options{Server: p.Server}
+	if protectedReplacement {
+		snapshotOpts.Server, err = protectedReplacementBootstrap(ctx, replacementSource, req, resolveTunDNSNameScoped)
+		if err != nil {
+			return api.LifecycleResponse{}, withTunFailurePhase("server-bypass", "", "not-started", err)
+		}
+	}
 	snapshot := m.collectTunResourceSnapshot(ctx, snapshotOpts)
 	// A proven competing ~. owner blocks immediately. Missing/unsupported
 	// resolved remains subject to the existing, more specific DNS planner
@@ -94,8 +105,12 @@ func (m *XrayManager) connectTun(ctx context.Context, req api.ConnectRequest) (r
 	}
 	preHandoffPlan = xrayOwnedTunPlan(preHandoffPlan)
 	if preHandoffPlan.EgressMark == 0 {
-		if _, err := requireTunRuntimeServerBypass(preHandoffPlan); err != nil {
+		server, err := requireTunRuntimeServerBypass(preHandoffPlan)
+		if err != nil {
 			return api.LifecycleResponse{}, withTunFailurePhase("server-bypass", "", "not-started", err)
+		}
+		if protectedReplacement && server != snapshotOpts.Server {
+			return api.LifecycleResponse{}, withTunFailurePhase("server-bypass", "", "not-started", errors.New("preflight route does not match the replacement server"))
 		}
 	}
 	if err := requireTunPlanMutationFreePreflight(preHandoffPlan); err != nil {
@@ -112,11 +127,6 @@ func (m *XrayManager) connectTun(ctx context.Context, req api.ConnectRequest) (r
 		return api.LifecycleResponse{}, withTunFailurePhase("core-config-preflight", "", "not-started", err)
 	}
 
-	sessionStore := newNetworkSessionStateStore(runtimeDir, nil)
-	replacementSource, protectedReplacement, err := m.loadProtectedTunReplacementForRequest(sessionStore, req)
-	if err != nil {
-		return api.LifecycleResponse{}, withTunFailurePhase("handoff", "", "not-started", err)
-	}
 	if !protectedReplacement {
 		if err := m.preflightActiveReplacementSessionOwnership(ctx, preHandoffPlan.Snapshot, req.Handoff); err != nil {
 			return api.LifecycleResponse{}, withTunFailurePhase("handoff", "", "not-started", err)
@@ -204,6 +214,9 @@ func (m *XrayManager) connectTun(ctx context.Context, req api.ConnectRequest) (r
 		return api.LifecycleResponse{}, withTunFailurePhase("preflight", "", "not-started", err)
 	}
 	plan = xrayOwnedTunPlan(plan)
+	if protectedReplacement && plan.EgressMark == 0 && (tunRuntimeServerAddress(plan) != snapshotOpts.Server || plan.ServerBypass.Interface == plan.TunDevice.Name) {
+		return api.LifecycleResponse{}, withTunFailurePhase("server-bypass", "", "not-started", errors.New("replacement server has no matching bootstrap route outside the tunnel"))
+	}
 	if err := requireTunPlanMutationFreePreflight(plan); err != nil {
 		return api.LifecycleResponse{}, withTunFailurePhase("preflight", "", "not-started", err)
 	}

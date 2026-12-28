@@ -96,6 +96,57 @@ func TestResumeNetworkSessionReloadsRequestAfterReplacementReconciliation(t *tes
 	}
 }
 
+func TestResumeNetworkSessionDoesNotReadmitOldHandoffAfterCrash(t *testing.T) {
+	for _, stage := range []string{"protected", "replacing"} {
+		t.Run(stage, func(t *testing.T) {
+			continuation := newNetworkSessionContinuationStore(t.TempDir(), fixedBootID("boot-a"))
+			store := continuation.stateStore()
+			previous := testContinuationRequest()
+			previous.Handoff = api.HandoffReplacePodlaz
+			initial, err := store.BeginOrResume(previous)
+			if err != nil {
+				t.Fatal(err)
+			}
+			protection := testArmedPrivacyProtection()
+			if err := store.SetProtection(&protection); err != nil {
+				t.Fatal(err)
+			}
+			if stage == "replacing" {
+				candidate := previous
+				candidate.Profile.ID = "candidate"
+				candidate.Profile.Server = "candidate.example.test"
+				if _, err := store.BeginOrResume(candidate); err != nil {
+					t.Fatal(err)
+				}
+			}
+			continuation.reconcilePrivacy = func(_ context.Context, store networkSessionStateStore) error {
+				return store.RestoreReplacement()
+			}
+			continuation.recoverExact = func(context.Context, string) api.RecoveryResponse {
+				return api.RecoveryResponse{Mode: "execute"}
+			}
+			capture := &networkSessionRequestCaptureLifecycle{}
+			resumed, err := resumeNetworkSession(
+				context.Background(), continuation, newNetworkSessionLifecycle(capture, continuation),
+				func(context.Context) api.StatusResponse { return api.StatusResponse{Connection: "inactive"} },
+				func(context.Context, api.StatusResponse) api.RecoveryResponse { return api.RecoveryResponse{Mode: "execute"} },
+			)
+			if err != nil || !resumed {
+				t.Fatalf("resume protected session: resumed=%v err=%v", resumed, err)
+			}
+			want := previous
+			want.Handoff = api.HandoffBlock
+			state, exists, err := store.Load()
+			if err != nil || !exists || state.SessionID != initial.SessionID || state.Replacement != nil ||
+				!reflect.DeepEqual(state.Protection, &protection) || !reflect.DeepEqual(state.Request, want) ||
+				!reflect.DeepEqual(capture.requests, []api.ConnectRequest{want}) {
+				t.Fatalf("startup replayed handoff or changed protected authority: persisted=%q pending=%t calls=%d err=%v",
+					state.Request.Handoff, state.Replacement != nil, len(capture.requests), err)
+			}
+		})
+	}
+}
+
 func TestResumeNetworkSessionStopsBeforeDataPlaneRecoveryWhenPrivacyReconcileFails(t *testing.T) {
 	runtimeDir := t.TempDir()
 	continuation := newNetworkSessionContinuationStore(runtimeDir, fixedBootID("boot-a"))

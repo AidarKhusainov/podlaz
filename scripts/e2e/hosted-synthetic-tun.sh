@@ -20,6 +20,7 @@ GUEST_CIDR="172.31.254.2/30"
 HOST_IP="172.31.254.1"
 ENDPOINT_CIDR="172.31.253.1/32"
 ENDPOINT_IP="172.31.253.1"
+SECOND_ENDPOINT_IP="172.31.253.2"
 GUEST_ROOT="${E2E_TMP_ROOT}/system-guest"
 PRIVATE_ROOT="${E2E_TMP_ROOT}/private"
 XRAY_ROOT="${PRIVATE_ROOT}/synthetic-xray"
@@ -315,6 +316,9 @@ capture_outer_baseline() {
   ! sudo -n nft list table "${NFT_FAMILY}" "${NFT_TABLE}" >/dev/null 2>&1 || return 1
   assert_synthetic_range_available "${NETWORK_CIDR}"
   assert_synthetic_range_available "${ENDPOINT_CIDR}"
+  if [[ "${PODLAZ_E2E_PROFILE_TRANSITIONS}" == true ]]; then
+    assert_synthetic_range_available "${SECOND_ENDPOINT_IP}/32"
+  fi
   timeout 30 curl -4 -fsS --max-time 10 -o /dev/null https://github.com/
 }
 
@@ -488,6 +492,9 @@ setup_outer_plumbing() {
   sudo -n ip link set dev "${HOST_VETH}" up
   sudo -n ip link add dev "${HOST_ENDPOINT_DEV}" type dummy
   sudo -n ip addr add "${ENDPOINT_CIDR}" dev "${HOST_ENDPOINT_DEV}"
+  if [[ "${PODLAZ_E2E_PROFILE_TRANSITIONS}" == true ]]; then
+    sudo -n ip addr add "${SECOND_ENDPOINT_IP}/32" dev "${HOST_ENDPOINT_DEV}"
+  fi
   sudo -n ip link set dev "${HOST_ENDPOINT_DEV}" up
   printf '1\n' | sudo -n tee /proc/sys/net/ipv4/ip_forward >/dev/null
   sudo -n iptables -I DOCKER-USER 1 -i "${HOST_VETH}" -o "${OUTER_EGRESS_IF}" -s "${NETWORK_CIDR}" -m comment --comment podlaz-hosted-synthetic-tun-out -j ACCEPT
@@ -886,6 +893,22 @@ start_synthetic_typed_reference_endpoint() {
   printf 'independent-synthetic-reference=verified\n'
 }
 
+configure_transition_endpoints() {
+  local config="$1" second_uuid="$2" invalid_uuid="$3" port="$4"
+  # Sharing a port isolates address selection. Each listener accepts only its
+  # own profile, so a stale A address cannot carry a successful B session.
+  jq --arg ip "${SECOND_ENDPOINT_IP}" --arg uuid "${second_uuid}" '
+    .inbounds += [(.inbounds[0] | .listen = $ip | .settings.clients = [{id:$uuid}])]
+  ' "${config}" >"${config}.new"
+  mv "${config}.new" "${config}"
+  printf 'vless://%s@%s:%s?type=tcp&security=none&encryption=none#hosted-synthetic-b\n' \
+    "${second_uuid}" "${SECOND_ENDPOINT_IP}" "${port}" >"${XRAY_ROOT}/second-client-uri"
+  # Keep a same-address negative control for rollback of a rejected credential.
+  printf 'vless://%s@%s:%s?type=tcp&security=none&encryption=none#hosted-synthetic-rejected\n' \
+    "${invalid_uuid}" "${ENDPOINT_IP}" "${port}" >"${XRAY_ROOT}/rejected-client-uri"
+  chmod 0600 "${XRAY_ROOT}/second-client-uri" "${XRAY_ROOT}/rejected-client-uri"
+}
+
 start_synthetic_xray_endpoint() {
   local extract="${XRAY_ROOT}/package" config="${XRAY_ROOT}/server.json" uuid port
   install -d -m 0700 "${XRAY_ROOT}" "${extract}"
@@ -910,18 +933,6 @@ PY
       inbound_protocol=vless
       inbound_settings="{\"clients\":[{\"id\":\"${uuid}\"}],\"decryption\":\"none\"}"
       client_uri="vless://${uuid}@${ENDPOINT_IP}:${port}?type=tcp&security=none&encryption=none#hosted-synthetic"
-      if [[ "${PODLAZ_E2E_PROFILE_TRANSITIONS}" == true ]]; then
-        # Distinct provider credentials make A and B independent profiles
-        # while sharing a deterministic isolated endpoint fixture.
-        local second_uuid invalid_uuid
-        second_uuid="$("${extract}/usr/lib/podlaz/xray" uuid | tr -d '[:space:]')"
-        invalid_uuid="$("${extract}/usr/lib/podlaz/xray" uuid | tr -d '[:space:]')"
-        [[ "${second_uuid}" != "${uuid}" && "${invalid_uuid}" != "${uuid}" && "${invalid_uuid}" != "${second_uuid}" ]] || return 1
-        inbound_settings="$(jq -cn --arg first "${uuid}" --arg second "${second_uuid}" '{clients:[{id:$first},{id:$second}],decryption:"none"}')"
-        printf 'vless://%s@%s:%s?type=tcp&security=none&encryption=none#hosted-synthetic-b\n'           "${second_uuid}" "${ENDPOINT_IP}" "${port}" >"${XRAY_ROOT}/second-client-uri"
-        printf 'vless://%s@%s:%s?type=tcp&security=none&encryption=none#hosted-synthetic-rejected\n'           "${invalid_uuid}" "${ENDPOINT_IP}" "${port}" >"${XRAY_ROOT}/rejected-client-uri"
-        chmod 0600 "${XRAY_ROOT}/second-client-uri" "${XRAY_ROOT}/rejected-client-uri"
-      fi
       ;;
     vmess)
       inbound_protocol=vmess
@@ -975,6 +986,13 @@ PY
   "outbounds": [{"protocol": "freedom", "settings": {}}]
 }
 EOF_XRAY
+  if [[ "${PODLAZ_E2E_SYNTHETIC_PROTOCOL}" == vless && "${PODLAZ_E2E_PROFILE_TRANSITIONS}" == true ]]; then
+    local second_uuid invalid_uuid
+    second_uuid="$("${extract}/usr/lib/podlaz/xray" uuid | tr -d '[:space:]')"
+    invalid_uuid="$("${extract}/usr/lib/podlaz/xray" uuid | tr -d '[:space:]')"
+    [[ "${second_uuid}" != "${uuid}" && "${invalid_uuid}" != "${uuid}" && "${invalid_uuid}" != "${second_uuid}" ]] || return 1
+    configure_transition_endpoints "${config}" "${second_uuid}" "${invalid_uuid}" "${port}"
+  fi
   printf '%s\n' "${client_uri}" >"${XRAY_ROOT}/client-uri"
   chmod 0600 "${XRAY_ROOT}/client-uri"
   if [[ "${PODLAZ_E2E_SYNTHETIC_PROTOCOL}" == vmess || "${PODLAZ_E2E_SYNTHETIC_PROTOCOL}" == trojan ]]; then
@@ -991,11 +1009,17 @@ EOF_XRAY
   "${extract}/usr/lib/podlaz/xray" run -config "${config}" >"${XRAY_ROOT}/server.log" 2>&1 &
   XRAY_PID=$!
   for _ in $(seq 1 100); do
-    if ss -H -ltn | awk '{print $4}' | grep -Fx "${ENDPOINT_IP}:${port}" >/dev/null; then break; fi
+    if ss -H -ltn | awk '{print $4}' | grep -Fx "${ENDPOINT_IP}:${port}" >/dev/null &&
+       { [[ "${PODLAZ_E2E_PROFILE_TRANSITIONS}" != true ]] || ss -H -ltn | awk '{print $4}' | grep -Fx "${SECOND_ENDPOINT_IP}:${port}" >/dev/null; }; then
+      break
+    fi
     kill -0 "${XRAY_PID}" >/dev/null 2>&1 || return 1
     sleep 0.1
   done
   ss -H -ltn | awk '{print $4}' | grep -Fx "${ENDPOINT_IP}:${port}" >/dev/null || return 1
+  if [[ "${PODLAZ_E2E_PROFILE_TRANSITIONS}" == true ]]; then
+    ss -H -ltn | awk '{print $4}' | grep -Fx "${SECOND_ENDPOINT_IP}:${port}" >/dev/null || return 1
+  fi
   if [[ "${PODLAZ_E2E_SYNTHETIC_PROTOCOL}" == vmess ]]; then
     qualify_synthetic_typed_direct vmess "${extract}/usr/lib/podlaz/xray" "${port}" "${uuid}"
   elif [[ "${PODLAZ_E2E_SYNTHETIC_PROTOCOL}" == trojan ]]; then
@@ -1270,12 +1294,15 @@ PY
 # Each profile has a distinct UUID and durable profile ID; no real profile
 # credentials or private diagnostics leave the disposable guest.
 assert_transition_verified_active() {
-  local expected_profile="$1" expected_session="$2" expected_table="$3"
+  local expected_profile="$1" expected_session="$2" expected_table="$3" expected_address="${4:-${ENDPOINT_IP}}"
   wait_guest_status verified-active 150 || return 1
   [[ "$(guest_exec jq -er '.profile_id' "${GUEST_PRIVATE}/status.json")" == "${expected_profile}" ]] || return 1
   [[ "$(guest_exec jq -er '.session_id' /run/podlaz/network-session-continuation.json)" == "${expected_session}" ]] || return 1
   [[ "$(guest_exec jq -er '.protection.table' /run/podlaz/network-session-continuation.json)" == "${expected_table}" ]] || return 1
   assert_verified_active_authority || return 1
+  guest_exec jq -e --arg ip "${expected_address}" '
+    [.outbounds[] | select(.tag == "podlaz-tun-proxy" and .protocol == "vless") | .settings.vnext[].address] == [$ip]
+  ' /run/podlaz/generated/xray.json >/dev/null || return 1
   run_guest_user /usr/bin/podlaz status >"${PRIVATE_ROOT}/transition-status.stdout" 2>"${PRIVATE_ROOT}/transition-status.stderr" || return 1
   grep -Fx 'Status: Connected' "${PRIVATE_ROOT}/transition-status.stdout" >/dev/null || return 1
   grep -Fx 'Protection: Active' "${PRIVATE_ROOT}/transition-status.stdout" >/dev/null || return 1
@@ -1317,7 +1344,7 @@ qualify_lost_lifecycle_response() {
   wait "${TRANSITION_PROXY_PID}" || return 1
   TRANSITION_PROXY_PID=""
   guest_exec test -f "${marker}" || return 1
-  assert_transition_verified_active "${second_id}" "${session_id}" "${table_id}"
+  assert_transition_verified_active "${second_id}" "${session_id}" "${table_id}" "${SECOND_ENDPOINT_IP}"
   active_tx="$(guest_exec jq -er '.active_transaction_id' "${GUEST_PRIVATE}/status.json")"
   [[ -n "${active_tx}" ]] || return 1
 
@@ -1443,7 +1470,7 @@ qualify_profile_transitions() {
   wait_guest_status verified-active 150
   tx_b="$(guest_exec jq -er '.active_transaction_id' "${GUEST_PRIVATE}/status.json")"
   [[ "${second_id}" != "${first_id}" && "${tx_b}" != "${tx_a}" ]] || return 1
-  assert_transition_verified_active "${second_id}" "${session_id}" "${table_id}"
+  assert_transition_verified_active "${second_id}" "${session_id}" "${table_id}" "${SECOND_ENDPOINT_IP}"
   assert_transition_traffic
   record_evidence transition.a_to_b pass
 

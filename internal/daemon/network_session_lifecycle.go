@@ -59,6 +59,8 @@ func (l *networkSessionLifecycle) Connect(ctx context.Context, request api.Conne
 	replacementAttempt := previousExists && api.NormalizeHandoffPolicy(request.Handoff) == api.HandoffReplacePodlaz
 	l.continuationMu.Unlock()
 
+	previous = networkSessionReplayRequest(previous)
+
 	// The durable Network Session save above is the lifecycle epoch admission
 	// point. Request-facing startup/shutdown gates and the operation coordinator
 	// reject before reaching it, so an unadmitted request cannot erase the last
@@ -236,6 +238,17 @@ func (l *networkSessionLifecycle) ReconcileProtectedTun(ctx context.Context, exp
 		return fmt.Errorf("reconcile protected TUN Network Session: %w", err)
 	}
 	return nil
+}
+
+// A stale client status can supply replace-podlaz on a first connection. That
+// one-shot hint cannot authorize another handoff on rollback or daemon restart.
+// Saving it again would reserve a self-replacement and reconnecting could tear
+// down the previous generation even when candidate preflight left it intact.
+func networkSessionReplayRequest(request api.ConnectRequest) api.ConnectRequest {
+	if api.NormalizeHandoffPolicy(request.Handoff) == api.HandoffReplacePodlaz {
+		request.Handoff = api.HandoffBlock
+	}
+	return request
 }
 
 func (l *networkSessionLifecycle) restorePreviousContinuation(previous api.ConnectRequest, exists bool) error {
@@ -474,7 +487,7 @@ func resumeNetworkSessionWithTerminalObservation(
 		if state.Intent != networkSessionIntentResume {
 			return fail(api.NetworkSessionResumeStageConnectReplay, api.NetworkSessionResumeOutcomeIncomplete, legacyMigration, false, fmt.Errorf("Network Session startup replay cancelled by intent %q", state.Intent))
 		}
-		if _, err := lifecycle.Connect(ctx, state.Request); err != nil {
+		if _, err := lifecycle.Connect(ctx, networkSessionReplayRequest(state.Request)); err != nil {
 			replayErr := persistNetworkSessionReplayFailure(ctx, continuation, state, legacyMigration, fmt.Errorf("resume network session: %w", err))
 			currentAttempt, currentAttemptExists, currentAttemptErr = currentNetworkSessionReplayAttempt(continuation, state)
 			if currentAttemptErr != nil {

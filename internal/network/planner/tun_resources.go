@@ -188,6 +188,12 @@ func PlanTunForSession(p profile.Profile, s snapshot.Snapshot, opts TunOptions) 
 	return PlanTunForSessionWithAllocationEvidence(p, s, evidence, opts)
 }
 
+// UsesMarkedTunEgress reports whether Xray owns endpoint selection. These
+// profiles need a socket mark instead of a daemon-resolved server bypass.
+func UsesMarkedTunEgress(p profile.Profile) bool {
+	return profile.IsProviderXrayConfigProfile(p) || (p.Engine == profile.EngineXray && (p.Protocol == "vmess" || p.Protocol == "trojan" || p.Protocol == "shadowsocks"))
+}
+
 // PlanTunForSessionWithAllocationEvidence keeps diagnostic composition separate
 // from collision-sensitive allocation authority.
 func PlanTunForSessionWithAllocationEvidence(p profile.Profile, s snapshot.Snapshot, evidence snapshot.TunAllocationEvidence, opts TunOptions) (TunPlan, error) {
@@ -222,7 +228,7 @@ func PlanTunForSessionWithAllocationEvidence(p profile.Profile, s snapshot.Snaps
 	egressMark := uint32(0)
 	dnsPlan := dnsPlan(s, device, normalizeDNSServers(opts.DNSServers))
 	var firewall TunFirewallPlan
-	if profile.IsProviderXrayConfigProfile(p) || (p.Engine == profile.EngineXray && (p.Protocol == "vmess" || p.Protocol == "trojan" || p.Protocol == "shadowsocks")) {
+	if UsesMarkedTunEgress(p) {
 		egressMark = resources.EgressMark
 		policyRules = append([]TunPolicyRulePlan{{
 			Family:   "ipv4",
