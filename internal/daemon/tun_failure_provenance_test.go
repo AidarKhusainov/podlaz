@@ -120,6 +120,37 @@ func TestTunDoctorShowsFailedWriteWithoutAdvertisingSavedReport(t *testing.T) {
 	}
 }
 
+func TestDelayedLiveDoctorCannotReplaceNewerRollbackEvidence(t *testing.T) {
+	manager := NewXrayManager(t.TempDir())
+	input := productionTunDiagnosticInput()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // Skip the live probes. Only their completion order matters.
+	summary := manager.persistTunFailureReport(tundiag.Finalize(tundiag.Report{
+		FailurePhase:   "route-verify",
+		RollbackStatus: "pending",
+		Probes: []tundiag.ProbeResult{{
+			ID: "lifecycle-failure-connectivity-verify", Layer: tundiag.LayerSession,
+			Status: tundiag.ProbeFail, Classification: tundiag.ClassRouteFailure,
+		}},
+	}))
+	for _, status := range []string{"pending", "completed"} {
+		if status == "completed" {
+			summary = manager.finalizeTunFailureDiagnosticRollback(ctx, summary, status)
+		}
+		if !summary.Persisted {
+			t.Fatalf("newer failure was displaced before %s", status)
+		}
+		late := manager.runAndPersistTunDiagnostics(ctx, input)
+		if _, ok := late.Probe("session-changed"); !ok || late.ReportPath != "" {
+			t.Fatalf("stale live result was advertised as current: %#v", late)
+		}
+		current := manager.TunDiagnostics(ctx)
+		if current.Historical || current.FailurePhase != "route-verify" || current.RollbackStatus != status {
+			t.Fatalf("stale live result displaced %s failure: %#v", status, current)
+		}
+	}
+}
+
 func TestProtectedFailureReportSeparatesScopedLookupFromSupplementaryProbe(t *testing.T) {
 	_, scoped := (netexecutor.ResolvedScopedQueryVerifier{Runner: wrongLinkReplayRunner{}}).Query(
 		context.Background(), "podlaz0", 7, "private.example.test")

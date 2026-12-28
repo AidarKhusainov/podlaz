@@ -1300,6 +1300,8 @@ assert_transition_verified_active() {
   [[ "$(guest_exec jq -er '.session_id' /run/podlaz/network-session-continuation.json)" == "${expected_session}" ]] || return 1
   [[ "$(guest_exec jq -er '.protection.table' /run/podlaz/network-session-continuation.json)" == "${expected_table}" ]] || return 1
   assert_verified_active_authority || return 1
+  # jq expands its own $ip variable from --arg.
+  # shellcheck disable=SC2016
   guest_exec jq -e --arg ip "${expected_address}" '
     [.outbounds[] | select(.tag == "podlaz-tun-proxy" and .protocol == "vless") | .settings.vnext[].address] == [$ip]
   ' /run/podlaz/generated/xray.json >/dev/null || return 1
