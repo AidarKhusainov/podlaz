@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/AidarKhusainov/podlaz/internal/api"
+	netexecutor "github.com/AidarKhusainov/podlaz/internal/network/executor"
 	"github.com/AidarKhusainov/podlaz/internal/network/planner"
 	netsnapshot "github.com/AidarKhusainov/podlaz/internal/network/snapshot"
 )
@@ -57,7 +58,7 @@ func protectedBootstrapIPv4(protection networkSessionProtection, server string) 
 // protectedReplacementBootstrap pins a single candidate before widening the
 // envelope. All later route observations use this address, even after the
 // source link and its DNS configuration have disappeared.
-func protectedReplacementBootstrap(ctx context.Context, source protectedTunReplacementSource, target api.ConnectRequest, resolve tunScopedDNSResolveFunc) (string, error) {
+func protectedReplacementBootstrap(ctx context.Context, source protectedTunReplacementSource, target api.ConnectRequest, runner netexecutor.CommandRunner) (string, error) {
 	marked := planner.UsesMarkedTunEgress(profileFromSnapshot(target.Profile))
 	if marked != (source.Protection.CompositionVersion == privacyEnvelopeMarkedCompositionVersion) {
 		return "", errors.New("protected replacement cannot mix endpoint and marked egress")
@@ -86,11 +87,28 @@ func protectedReplacementBootstrap(ctx context.Context, source protectedTunRepla
 	if err != nil {
 		return "", err
 	}
+	dns, err := tunRevalidationDNSPlan(source.Transaction.DesiredPlan.DNS, address.Interface)
+	if err != nil {
+		return "", err
+	}
 	queryCtx, cancel := context.WithTimeout(ctx, dnsProbeTimeout)
 	defer cancel()
-	answers, err := resolve(queryCtx, address, server)
+	// Scope alone cannot prove which resolvers currently serve the link.
+	// Fence the lookup with the committed DNS configuration as well as the
+	// exact TUN identity checked by VerifyScoped.
+	verifier := netexecutor.ResolvedDNSExecutor{Runner: runner, VerifyAttempts: 1}
+	if err := verifier.Verify(queryCtx, dns); err != nil {
+		return "", newTunVerificationError("resolved-link", "The source VPN DNS configuration could not be verified", err)
+	}
+	answers, err := (netexecutor.TunDNSReadinessVerifier{Runner: runner}).VerifyScoped(queryCtx, address, server)
 	if err != nil {
+		if errors.Is(err, netexecutor.ErrResolvedLinkNotReady) {
+			return "", newTunVerificationError("resolved-link", "The source VPN link is not ready for DNS verification", err)
+		}
 		return "", newTunVerificationError("resolved-link-query", "Could not resolve the replacement server through the active VPN", err)
+	}
+	if err := verifier.Verify(queryCtx, dns); err != nil {
+		return "", newTunVerificationError("resolved-link", "The source VPN DNS configuration could not be reverified", err)
 	}
 	for _, answer := range answers {
 		if ip := net.ParseIP(answer); ip != nil && ip.To4() != nil {

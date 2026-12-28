@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	"github.com/AidarKhusainov/podlaz/internal/api"
-	"github.com/AidarKhusainov/podlaz/internal/network/planner"
+	netexecutor "github.com/AidarKhusainov/podlaz/internal/network/executor"
 	netsnapshot "github.com/AidarKhusainov/podlaz/internal/network/snapshot"
 	"github.com/AidarKhusainov/podlaz/internal/profile"
 )
@@ -59,12 +59,12 @@ func TestProtectedReplacementPinsCandidateUntilCommitOrCrashRecovery(t *testing.
 				Protection:  *state.Replacement.PreviousProtection,
 				Transaction: issue245DesiredRevalidationTransaction(),
 			}
-			endpoint, err := protectedReplacementBootstrap(ctx, source, state.Request, func(queryCtx context.Context, address planner.TunAddressPlan, name string) ([]string, error) {
-				if _, ok := queryCtx.Deadline(); !ok || address.Interface != "podlaz0" || address.LinkIndex != 9 || name != state.Request.Profile.Server {
-					t.Fatal("candidate DNS was not bounded and scoped to the source transaction")
-				}
-				return []string{"192.0.2.20", "192.0.2.21"}, nil
-			})
+			source.Transaction.DesiredPlan.TUNAddress.LinkIndex = 7
+			runner := newReplacementBootstrapRunner()
+			endpoint, err := protectedReplacementBootstrap(ctx, source, state.Request, runner)
+			if runner.queries != 1 {
+				t.Fatalf("scoped queries=%d, want one", runner.queries)
+			}
 			if err != nil || endpoint != "192.0.2.20" {
 				t.Fatalf("candidate endpoint=%q, err=%v", endpoint, err)
 			}
@@ -104,10 +104,7 @@ func TestProtectedReplacementDoesNotResolveLiteralsRepairsOrMarkedProfiles(t *te
 	source := protectedTunReplacementSource{Kind: protectedTunReplacementDegraded, Request: testContinuationRequest(), Protection: testArmedPrivacyProtection()}
 	target := source.Request
 	target.Handoff = api.HandoffReplacePodlaz
-	noDNS := func(context.Context, planner.TunAddressPlan, string) ([]string, error) {
-		t.Fatal("unexpected DNS lookup")
-		return nil, nil
-	}
+	noDNS := newReplacementBootstrapRunner()
 	ctx := context.Background()
 	if got, err := protectedReplacementBootstrap(ctx, source, target, noDNS); err != nil || got != "192.0.2.10" {
 		t.Fatalf("same request rebuild=%q err=%v", got, err)
@@ -133,6 +130,9 @@ func TestProtectedReplacementDoesNotResolveLiteralsRepairsOrMarkedProfiles(t *te
 			t.Fatalf("marked %s bootstrap=%q err=%v", protocol, got, err)
 		}
 	}
+	if len(noDNS.commands) != 0 || noDNS.queries != 0 {
+		t.Fatal("unexpected DNS lookup")
+	}
 }
 
 func TestProtectedReplacementRejectsUnprovenCandidateDNS(t *testing.T) {
@@ -145,16 +145,66 @@ func TestProtectedReplacementRejectsUnprovenCandidateDNS(t *testing.T) {
 	target := source.Request
 	target.Profile.Server = "replacement.example.test"
 	target.Handoff = api.HandoffReplacePodlaz
-	ctx := context.Background()
-	cause := errors.New("query failed for " + target.Profile.Server)
-	resolve := func(context.Context, planner.TunAddressPlan, string) ([]string, error) {
-		return []string{"192.0.2.20"}, cause
+	source.Transaction.DesiredPlan.TUNAddress.LinkIndex = 7
+	for _, stage := range []string{"wrong index", "extra resolver", "foreign owner", "query failed", "resolver changed", "unsafe name"} {
+		t.Run(stage, func(t *testing.T) {
+			current, request := source, target
+			runner := newReplacementBootstrapRunner()
+			wantQueries := 0
+			switch stage {
+			case "wrong index":
+				current.Transaction.DesiredPlan.TUNAddress.LinkIndex++
+			case "extra resolver":
+				runner.resolvedStatus = strings.Replace(runner.resolvedStatus, "192.0.2.53", "192.0.2.53 192.0.2.54", 1)
+			case "foreign owner":
+				runner.resolvedStatus += "\nLink 8 (other0)\nProtocols: +DefaultRoute\nDNS Domain: ~."
+			case "query failed":
+				runner.queryErr = errors.New("query failed for " + target.Profile.Server)
+				wantQueries = 1
+			case "resolver changed":
+				runner.changeDNS = true
+				wantQueries = 1
+			case "unsafe name":
+				request.Profile.Server = "--interface=8"
+			}
+			got, err := protectedReplacementBootstrap(context.Background(), current, request, runner)
+			if got != "" || err == nil || runner.queries != wantQueries || strings.Contains(err.Error(), target.Profile.Server) {
+				t.Fatalf("unexpected lookup result, got=%q queries=%d err=%v", got, runner.queries, err)
+			}
+			if runner.queryErr != nil && !errors.Is(err, runner.queryErr) {
+				t.Fatal("original query failure was lost")
+			}
+			var verification *TunVerificationError
+			if stage == "wrong index" && (!errors.As(err, &verification) || verification.Phase != "resolved-link") {
+				t.Fatal("pre-query link failure was attributed to the DNS lookup")
+			}
+		})
 	}
-	if got, err := protectedReplacementBootstrap(ctx, source, target, resolve); got != "" || !errors.Is(err, cause) || strings.Contains(err.Error(), target.Profile.Server) {
-		t.Fatalf("DNS error not retained privately, got=%q err=%v", got, err)
+}
+
+type replacementBootstrapRunner struct {
+	*productionTunCommandRunner
+	queries   int
+	queryErr  error
+	changeDNS bool
+}
+
+func newReplacementBootstrapRunner() *replacementBootstrapRunner {
+	base := newProductionTunCommandRunner("Global\nLink 7 (podlaz0)\nProtocols: +DefaultRoute\nDNS Servers: 192.0.2.53\nDNS Domain: ~.")
+	base.tunAddress = true
+	return &replacementBootstrapRunner{productionTunCommandRunner: base}
+}
+
+func (r *replacementBootstrapRunner) Run(ctx context.Context, name string, args ...string) (netexecutor.CommandResult, error) {
+	if name == "resolvectl" && strings.Join(args, " ") == "--cache=no --interface=7 -4 query replacement.example.test" {
+		r.queries++
+		if _, ok := ctx.Deadline(); !ok {
+			return netexecutor.CommandResult{}, errors.New("unbounded candidate query")
+		}
+		if r.changeDNS {
+			r.resolvedStatus = strings.Replace(r.resolvedStatus, "192.0.2.53", "192.0.2.54", 1)
+		}
+		return netexecutor.CommandResult{Stdout: "replacement.example.test: 192.0.2.20 192.0.2.21 -- link: podlaz0"}, r.queryErr
 	}
-	source.Transaction.DesiredPlan.TUNAddress.LinkIndex = 0
-	if got, err := protectedReplacementBootstrap(ctx, source, target, resolve); got != "" || err == nil || errors.Is(err, cause) {
-		t.Fatalf("missing source identity allowed DNS, got=%q err=%v", got, err)
-	}
+	return r.productionTunCommandRunner.Run(ctx, name, args...)
 }

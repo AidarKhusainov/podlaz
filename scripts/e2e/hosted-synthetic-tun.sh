@@ -21,6 +21,8 @@ HOST_IP="172.31.254.1"
 ENDPOINT_CIDR="172.31.253.1/32"
 ENDPOINT_IP="172.31.253.1"
 SECOND_ENDPOINT_IP="172.31.253.2"
+TRANSITION_PROBE_IP="172.31.253.3"
+TRANSITION_PROBE="/workspace/scripts/e2e/lib/transition_egress.py"
 GUEST_ROOT="${E2E_TMP_ROOT}/system-guest"
 PRIVATE_ROOT="${E2E_TMP_ROOT}/private"
 XRAY_ROOT="${PRIVATE_ROOT}/synthetic-xray"
@@ -67,6 +69,8 @@ if [[ "${PODLAZ_E2E_PROFILE_TRANSITIONS}" == true ]]; then
     transition.a_to_b
     transition.b_to_a
     transition.failed_switch_restored
+    transition.distinct_failure_restored
+    transition.direct_egress_blocked
     transition.resolver_restarted
     transition.fresh_failure_reconnected
     transition.lost_response_committed
@@ -318,6 +322,7 @@ capture_outer_baseline() {
   assert_synthetic_range_available "${ENDPOINT_CIDR}"
   if [[ "${PODLAZ_E2E_PROFILE_TRANSITIONS}" == true ]]; then
     assert_synthetic_range_available "${SECOND_ENDPOINT_IP}/32"
+    assert_synthetic_range_available "${TRANSITION_PROBE_IP}/32"
   fi
   timeout 30 curl -4 -fsS --max-time 10 -o /dev/null https://github.com/
 }
@@ -494,6 +499,7 @@ setup_outer_plumbing() {
   sudo -n ip addr add "${ENDPOINT_CIDR}" dev "${HOST_ENDPOINT_DEV}"
   if [[ "${PODLAZ_E2E_PROFILE_TRANSITIONS}" == true ]]; then
     sudo -n ip addr add "${SECOND_ENDPOINT_IP}/32" dev "${HOST_ENDPOINT_DEV}"
+    sudo -n ip addr add "${TRANSITION_PROBE_IP}/32" dev "${HOST_ENDPOINT_DEV}"
   fi
   sudo -n ip link set dev "${HOST_ENDPOINT_DEV}" up
   printf '1\n' | sudo -n tee /proc/sys/net/ipv4/ip_forward >/dev/null
@@ -502,6 +508,16 @@ setup_outer_plumbing() {
   sudo -n nft add table "${NFT_FAMILY}" "${NFT_TABLE}"
   sudo -n nft "add chain ${NFT_FAMILY} ${NFT_TABLE} postrouting { type nat hook postrouting priority srcnat; policy accept; }"
   sudo -n nft add rule "${NFT_FAMILY}" "${NFT_TABLE}" postrouting ip saddr "${NETWORK_CIDR}" oifname "${OUTER_EGRESS_IF}" masquerade
+  if [[ "${PODLAZ_E2E_PROFILE_TRANSITIONS}" == true ]]; then
+    # Observe only the guest veth and a dedicated off-link synthetic address.
+    # These rules have no verdict and disappear with the outer fixture table.
+    sudo -n nft "add chain ${NFT_FAMILY} ${NFT_TABLE} transition { type filter hook prerouting priority raw; policy accept; }"
+    local port
+    for port in 53 443; do
+      sudo -n nft add rule "${NFT_FAMILY}" "${NFT_TABLE}" transition iifname "${HOST_VETH}" ip daddr "${TRANSITION_PROBE_IP}" tcp dport "${port}" counter
+    done
+    sudo -n nft add rule "${NFT_FAMILY}" "${NFT_TABLE}" transition iifname "${HOST_VETH}" ip daddr "${TRANSITION_PROBE_IP}" udp dport 53 counter
+  fi
 }
 
 guest_exec() {
@@ -894,7 +910,8 @@ start_synthetic_typed_reference_endpoint() {
 }
 
 configure_transition_endpoints() {
-  local config="$1" second_uuid="$2" invalid_uuid="$3" port="$4"
+  local config="$1" second_uuid="$2" invalid_uuid="$3" port="$4" first_uuid
+  first_uuid="$(jq -er '.inbounds[0].settings.clients[0].id' "${config}")"
   # Sharing a port isolates address selection. Each listener accepts only its
   # own profile, so a stale A address cannot carry a successful B session.
   jq --arg ip "${SECOND_ENDPOINT_IP}" --arg uuid "${second_uuid}" '
@@ -906,7 +923,11 @@ configure_transition_endpoints() {
   # Keep a same-address negative control for rollback of a rejected credential.
   printf 'vless://%s@%s:%s?type=tcp&security=none&encryption=none#hosted-synthetic-rejected\n' \
     "${invalid_uuid}" "${ENDPOINT_IP}" "${port}" >"${XRAY_ROOT}/rejected-client-uri"
-  chmod 0600 "${XRAY_ROOT}/second-client-uri" "${XRAY_ROOT}/rejected-client-uri"
+  # A's valid credential must fail on B. Reusing the stale A address here
+  # would otherwise falsely report this switch as successful.
+  printf 'vless://%s@%s:%s?type=tcp&security=none&encryption=none#hosted-synthetic-rejected-b\n' \
+    "${first_uuid}" "${SECOND_ENDPOINT_IP}" "${port}" >"${XRAY_ROOT}/rejected-b-client-uri"
+  chmod 0600 "${XRAY_ROOT}/second-client-uri" "${XRAY_ROOT}/rejected-client-uri" "${XRAY_ROOT}/rejected-b-client-uri"
 }
 
 start_synthetic_xray_endpoint() {
@@ -1291,8 +1312,7 @@ PY
 
 
 # The installed-package transition suite runs only in the standard VLESS guest.
-# Each profile has a distinct UUID and durable profile ID; no real profile
-# credentials or private diagnostics leave the disposable guest.
+# Each profile has a distinct durable ID. No private diagnostics leave the guest.
 assert_transition_verified_active() {
   local expected_profile="$1" expected_session="$2" expected_table="$3" expected_address="${4:-${ENDPOINT_IP}}"
   wait_guest_status verified-active 150 || return 1
@@ -1336,11 +1356,12 @@ qualify_lost_lifecycle_response() {
   guest_exec test -S "${dir}/podlazd.sock" || return 1
 
   set +e
-  run_guest_user env PODLAZ_RUNTIME_DIR="${dir}" /usr/bin/podlaz connect "${second_selector}" \
+  run_guest_user env PODLAZ_RUNTIME_DIR="${dir}" python3 "${TRANSITION_PROBE}" "${GUEST_IF}" "${TRANSITION_PROBE_IP}" connect "${second_selector}" \
     >"${PRIVATE_ROOT}/lost-response-connect.stdout" 2>"${PRIVATE_ROOT}/lost-response-connect.stderr"
   failed_rc=$?
   set -e
-  (( failed_rc != 0 )) || return 1
+  (( failed_rc != 0 && failed_rc != 125 )) || return 1
+  assert_transition_counters blocked
   ! grep -Fx 'Connected' "${PRIVATE_ROOT}/lost-response-connect.stdout" >/dev/null || return 1
   grep -F 'daemon lifecycle outcome unknown' "${PRIVATE_ROOT}/lost-response-connect.stderr" >/dev/null || return 1
   wait "${TRANSITION_PROXY_PID}" || return 1
@@ -1352,8 +1373,9 @@ qualify_lost_lifecycle_response() {
 
   # The next command observes the committed B generation, then replaces it
   # with A. It must not replay the lost B mutation or publish a false A no-op.
-  run_guest_user /usr/bin/podlaz connect "${first_selector}" >"${PRIVATE_ROOT}/after-lost-response.stdout" \
+  run_protected_transition "${first_selector}" >"${PRIVATE_ROOT}/after-lost-response.stdout" \
     2>"${PRIVATE_ROOT}/after-lost-response.stderr"
+  assert_transition_counters blocked
   record_evidence transition.lost_response_committed pass
 }
 
@@ -1363,13 +1385,33 @@ assert_transition_traffic() {
   guest_exec timeout 30 curl -4 -fsS -o /dev/null https://example.com/
 }
 
+assert_transition_counters() {
+  local counters
+  counters="$(sudo -n nft -j list chain "${NFT_FAMILY}" "${NFT_TABLE}" transition |
+    jq -ce '[.nftables[] | .rule.expr[]? | .counter.packets? // empty]')" || return 1
+  case "$1" in
+    blocked) [[ "${counters}" == '[0,0,0]' ]] ;;
+    control) jq -e 'length == 3 and all(.[]; type == "number" and . > 0)' <<<"${counters}" >/dev/null ;;
+    *) return 1 ;;
+  esac
+}
+
+run_protected_transition() {
+  run_guest_user python3 "${TRANSITION_PROBE}" "${GUEST_IF}" "${TRANSITION_PROBE_IP}" connect "$@"
+}
+
 assert_rejected_profile() {
   local selector="$1" restore="$2" cursor previous rc=0
   cursor="$(guest_exec journalctl -u podlazd.service -n 1 --no-pager -o json | jq -er '.__CURSOR')"
   previous="$(guest_exec jq -er '.generated_at' /run/podlaz/diagnostics/tun-last.json)"
   [[ -n "${cursor}" && -n "${previous}" ]] || return 1
-  run_guest_user /usr/bin/podlaz connect "${selector}" >"${PRIVATE_ROOT}/rejected-${restore}.stdout" 2>"${PRIVATE_ROOT}/rejected-${restore}.stderr" || rc=$?
-  (( rc != 0 )) || return 1
+  if [[ "${restore}" == completed ]]; then
+    run_protected_transition "${selector}" >"${PRIVATE_ROOT}/rejected-${restore}.stdout" 2>"${PRIVATE_ROOT}/rejected-${restore}.stderr" || rc=$?
+    assert_transition_counters blocked
+  else
+    run_guest_user /usr/bin/podlaz connect "${selector}" >"${PRIVATE_ROOT}/rejected-${restore}.stdout" 2>"${PRIVATE_ROOT}/rejected-${restore}.stderr" || rc=$?
+  fi
+  (( rc != 0 && rc != 125 )) || return 1
   ! grep -Fx 'Connected' "${PRIVATE_ROOT}/rejected-${restore}.stdout" >/dev/null || return 1
   grep -F 'rolled back' "${PRIVATE_ROOT}/rejected-${restore}.stderr" >/dev/null
   guest_exec journalctl --sync
@@ -1425,7 +1467,7 @@ qualify_profile_transitions() {
   [[ "${PODLAZ_E2E_PROFILE_TRANSITIONS}" == true ]] || return 0
   [[ "${PODLAZ_E2E_SYNTHETIC_PROTOCOL}" == vless && "${PODLAZ_E2E_GUEST_SUITE}" == noble ]] || return 1
 
-  local first_selector second_selector rejected_selector first_id second_id
+  local first_selector second_selector rejected_selector rejected_b_selector first_id second_id
   local session_id table_id tx_a tx_b tx_stable first_hash current_hash first_pid second_pid
 
   first_selector="$(guest_exec cat "${GUEST_PRIVATE}/profile-selector")"
@@ -1436,13 +1478,16 @@ qualify_profile_transitions() {
   first_hash="$(guest_exec sha256sum /run/podlaz/network-session-continuation.json | awk '{print $1}')"
 
   mark_failure product transition.import_profiles
-  guest_exec install -o e2e -g e2e -m 0600 /run/podlaz-synthetic-xray/second-client-uri "${GUEST_PRIVATE}/second-client-uri"
-  guest_exec install -o e2e -g e2e -m 0600 /run/podlaz-synthetic-xray/rejected-client-uri "${GUEST_PRIVATE}/rejected-client-uri"
-  run_guest_user /usr/bin/podlaz import "${GUEST_PRIVATE}/second-client-uri" >"${PRIVATE_ROOT}/second-import.stdout" 2>"${PRIVATE_ROOT}/second-import.stderr"
-  run_guest_user /usr/bin/podlaz import "${GUEST_PRIVATE}/rejected-client-uri" >"${PRIVATE_ROOT}/rejected-import.stdout" 2>"${PRIVATE_ROOT}/rejected-import.stderr"
+  local name
+  for name in second rejected rejected-b; do
+    guest_exec install -o e2e -g e2e -m 0600 "/run/podlaz-synthetic-xray/${name}-client-uri" "${GUEST_PRIVATE}/${name}-client-uri"
+    run_guest_user /usr/bin/podlaz import "${GUEST_PRIVATE}/${name}-client-uri" >"${PRIVATE_ROOT}/${name}-import.stdout" 2>"${PRIVATE_ROOT}/${name}-import.stderr"
+  done
   second_selector="$(sed -n 's/^Profile: //p' "${PRIVATE_ROOT}/second-import.stdout" | head -n1)"
   rejected_selector="$(sed -n 's/^Profile: //p' "${PRIVATE_ROOT}/rejected-import.stdout" | head -n1)"
-  [[ -n "${first_selector}" && -n "${second_selector}" && -n "${rejected_selector}" ]] || return 1
+  rejected_b_selector="$(sed -n 's/^Profile: //p' "${PRIVATE_ROOT}/rejected-b-import.stdout" | head -n1)"
+  [[ -n "${first_selector}" && -n "${second_selector}" && -n "${rejected_selector}" && -n "${rejected_b_selector}" ]] || return 1
+  [[ "${rejected_selector}" != "${rejected_b_selector}" ]] || return 1
   run_guest_user /usr/bin/podlaz profile list >"${PRIVATE_ROOT}/profile-list.stdout" 2>"${PRIVATE_ROOT}/profile-list.stderr"
   second_id="$(run_guest_user /usr/bin/podlaz profile show "${second_selector}" | sed -n 's/^ID: //p')"
   [[ -n "${second_id}" && "${second_id}" != "${first_id}" ]] || return 1
@@ -1468,7 +1513,8 @@ qualify_profile_transitions() {
   record_evidence transition.concurrent_connects pass
 
   mark_failure product transition.a_to_b
-  run_guest_user /usr/bin/podlaz connect "${second_selector}" >"${PRIVATE_ROOT}/a-to-b.stdout" 2>"${PRIVATE_ROOT}/a-to-b.stderr"
+  run_protected_transition "${second_selector}" >"${PRIVATE_ROOT}/a-to-b.stdout" 2>"${PRIVATE_ROOT}/a-to-b.stderr"
+  assert_transition_counters blocked
   wait_guest_status verified-active 150
   tx_b="$(guest_exec jq -er '.active_transaction_id' "${GUEST_PRIVATE}/status.json")"
   [[ "${second_id}" != "${first_id}" && "${tx_b}" != "${tx_a}" ]] || return 1
@@ -1478,7 +1524,8 @@ qualify_profile_transitions() {
 
   mark_failure product transition.b_to_a
   # Unqualified connect must still use the user's originally selected A.
-  run_guest_user /usr/bin/podlaz connect >"${PRIVATE_ROOT}/b-to-a.stdout" 2>"${PRIVATE_ROOT}/b-to-a.stderr"
+  run_protected_transition >"${PRIVATE_ROOT}/b-to-a.stdout" 2>"${PRIVATE_ROOT}/b-to-a.stderr"
+  assert_transition_counters blocked
   assert_transition_verified_active "${first_id}" "${session_id}" "${table_id}"
   [[ "$(guest_exec jq -er '.active_transaction_id' "${GUEST_PRIVATE}/status.json")" != "${tx_b}" ]] || return 1
   assert_transition_traffic
@@ -1493,6 +1540,12 @@ qualify_profile_transitions() {
   assert_transition_traffic
   record_evidence transition.failed_switch_restored pass
 
+  mark_failure product transition.distinct_failure_restored
+  assert_rejected_profile "${rejected_b_selector}" completed
+  assert_transition_verified_active "${first_id}" "${session_id}" "${table_id}"
+  assert_transition_traffic
+  record_evidence transition.distinct_failure_restored pass
+
   qualify_lost_lifecycle_response "${first_selector}" "${second_selector}" "${second_id}" "${session_id}" "${table_id}"
   assert_transition_verified_active "${first_id}" "${session_id}" "${table_id}"
 
@@ -1502,11 +1555,18 @@ qualify_profile_transitions() {
   record_evidence transition.restart_restored pass
   qualify_resolver_restart "${first_id}" "${session_id}" "${table_id}"
 
-  mark_failure product transition.fresh_failure_reconnected
+  mark_failure product transition.direct_egress_blocked
+  assert_transition_counters blocked
   run_guest_user /usr/bin/podlaz disconnect >"${PRIVATE_ROOT}/before-fresh-failure.stdout"
   wait_guest_status clean-inactive 80
   assert_terminal_authority_clean
-  assert_rejected_profile "${rejected_selector}" none
+  mark_failure fixture transition.direct_egress_control
+  run_guest_user python3 "${TRANSITION_PROBE}" "${GUEST_IF}" "${TRANSITION_PROBE_IP}" control
+  assert_transition_counters control
+  record_evidence transition.direct_egress_blocked pass
+
+  mark_failure product transition.fresh_failure_reconnected
+  assert_rejected_profile "${rejected_b_selector}" none
   wait_guest_status failed-connect-inactive 80
   assert_terminal_authority_clean
   assert_guest_network_baseline_restored
