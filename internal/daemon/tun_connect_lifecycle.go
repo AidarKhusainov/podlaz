@@ -81,7 +81,7 @@ func (m *XrayManager) connectTun(ctx context.Context, req api.ConnectRequest) (r
 	}
 	snapshotOpts := netsnapshot.Options{Server: p.Server}
 	if protectedReplacement {
-		snapshotOpts.Server, err = protectedReplacementBootstrap(ctx, replacementSource, req, resolveTunDNSNameScoped)
+		snapshotOpts.Server, err = protectedReplacementBootstrap(ctx, replacementSource, req, netexecutor.OSRunner{})
 		if err != nil {
 			return api.LifecycleResponse{}, withTunFailurePhase("server-bypass", "", "not-started", err)
 		}

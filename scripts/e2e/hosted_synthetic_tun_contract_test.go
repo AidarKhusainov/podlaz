@@ -382,10 +382,33 @@ jq -e --arg a "$ENDPOINT_IP" --arg b "$SECOND_ENDPOINT_IP" '
 ' "$config" >/dev/null
 grep -qF "vless://second@$SECOND_ENDPOINT_IP:4321?" "$XRAY_ROOT/second-client-uri"
 grep -qF "vless://rejected@$ENDPOINT_IP:4321?" "$XRAY_ROOT/rejected-client-uri"
+grep -qF "vless://first@$SECOND_ENDPOINT_IP:4321?" "$XRAY_ROOT/rejected-b-client-uri"
 `)
 	cmd.Env = append(os.Environ(), "E2E_ARTIFACT_DIR="+t.TempDir(), "E2E_TMP_ROOT="+t.TempDir())
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("validate off-link transition fixture: %v\n%s", err, output)
+	}
+}
+
+func TestHostedSyntheticTUNTransitionRequiresLiveCountersAndNoEscapedPackets(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq is required to exercise the packet counter contract")
+	}
+	cmd := exec.Command("bash", "-c", `
+source ./hosted-synthetic-tun.sh
+sudo() { jq -n --argjson samples "$packets" '{nftables:([$samples[] | {rule:{expr:[{counter:{packets:.}}]}}])}'; }
+packets='[0,0,0]'
+assert_transition_counters blocked
+if assert_transition_counters control; then exit 1; fi
+packets='[1,2,1]'
+assert_transition_counters control
+for packets in '[1,0,0]' '[0,1,0]' '[0,0,1]' '[0,0]' '[]'; do
+  if assert_transition_counters blocked || assert_transition_counters control; then exit 1; fi
+done
+`)
+	cmd.Env = append(os.Environ(), "E2E_ARTIFACT_DIR="+t.TempDir(), "E2E_TMP_ROOT="+t.TempDir())
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("validate transition counters: %v\n%s", err, output)
 	}
 }
 
