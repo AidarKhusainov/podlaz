@@ -39,6 +39,7 @@ PODLAZ_E2E_PROFILE_TRANSITIONS="${PODLAZ_E2E_PROFILE_TRANSITIONS:-false}"
 PODLAZ_E2E_GUEST_SUITE="${PODLAZ_E2E_GUEST_SUITE:-noble}"
 HOSTED_EXPECT_EXTERNAL_TERMINAL="${PODLAZ_E2E_HOSTED_EXPECT_EXTERNAL_TERMINAL:-false}"
 HOSTED_OFFLINE_DISCONNECT="${PODLAZ_E2E_HOSTED_OFFLINE_DISCONNECT:-false}"
+NM_PROBE="${PODLAZ_E2E_NM_ROUTE_PROBE:-}"
 
 EVIDENCE_KEYS=(
   candidate.provenance
@@ -106,6 +107,14 @@ if [[ "${HOSTED_OFFLINE_DISCONNECT}" == true ]]; then
     disconnect.restart_and_repeat
     disconnect.reconnect_after_uplink_restore
   )
+fi
+
+if [[ -n "${NM_PROBE}" ]]; then
+  case "${NM_PROBE}:${PODLAZ_E2E_SYNTHETIC_PROTOCOL}:${HOSTED_EXPECT_EXTERNAL_TERMINAL}:${HOSTED_OFFLINE_DISCONNECT}:${PODLAZ_E2E_PROFILE_TRANSITIONS}" in
+    shipped:vless:false:false:false|policy:vless:false:false:false|main:vless:false:false:false) ;;
+    *) fail "invalid NetworkManager experiment" ;;
+  esac
+  EVIDENCE_KEYS+=(nm.route_observed)
 fi
 
 CANDIDATE_DEB=""
@@ -432,6 +441,10 @@ prepare_system_guest() {
   sudo -n chroot "${GUEST_ROOT}" /usr/bin/env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     systemd systemd-sysv dbus ca-certificates sudo iproute2 nftables curl python3 gawk grep sed procps util-linux iputils-ping \
     network-manager systemd-resolved polkitd git jq openssl >>"${PRIVATE_ROOT}/guest-apt.log" 2>&1
+  if [[ -n "${NM_PROBE}" ]]; then
+    sudo -n chroot "${GUEST_ROOT}" /usr/bin/env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      network-manager-config-connectivity-ubuntu >>"${PRIVATE_ROOT}/guest-apt.log" 2>&1
+  fi
   sudo -n rm -f "${policy_rc}"
   sudo -n chroot "${GUEST_ROOT}" apt-get clean >/dev/null 2>&1
 
@@ -1606,6 +1619,11 @@ qualify_disconnect_with_unavailable_network() {
   record_evidence disconnect.reconnect_after_uplink_restore pass
 }
 
+observe_nm_route() {
+  mark_failure diagnostic_unknown "nm.${1}"
+  guest_exec python3 /workspace/scripts/e2e/nm_route_probe.py "$1" "${PODLAZ_E2E_GUEST_SUITE}"
+}
+
 run_scenario() {
   local import_code connect_code
   mark_failure infrastructure outer.baseline
@@ -1640,6 +1658,9 @@ run_scenario() {
   assert_ordinary_user_boundary
   record_evidence ordinary_user.boundary pass
   create_foreign_sentinel
+  if [[ -n "${NM_PROBE}" ]]; then
+    observe_nm_route uplink
+  fi
   capture_guest_network_baseline
   qualify_explicit_proxy_only
   hosted_control_pause candidate-ready
@@ -1696,6 +1717,12 @@ run_scenario() {
     mark_failure diagnostic_unknown tun.doctor
     run_tun_doctor
 
+    if [[ "${NM_PROBE}" == shipped ]]; then
+      observe_nm_route shipped
+      wait_guest_status verified-active 120
+      assert_verified_active_authority
+      record_evidence nm.route_observed pass
+    fi
     qualify_profile_transitions
     if [[ "${HOSTED_OFFLINE_DISCONNECT}" == true ]]; then
       prepare_offline_disconnect_qualification
@@ -1713,6 +1740,9 @@ run_scenario() {
   assert_terminal_authority_clean
   record_evidence tun.terminal_cleanup pass
   hosted_control_pause terminal-clean
+  if [[ -n "${NM_PROBE}" ]]; then
+    observe_nm_route uplink
+  fi
   assert_guest_network_baseline_restored
   record_evidence guest.baseline_restored pass
   mark_failure diagnostic_unknown guest.connectivity_restored
@@ -1724,6 +1754,15 @@ run_scenario() {
   run_clean_recovery
   record_evidence tun.recovery_clean pass
   qualify_systemd259_reconnect
+  if [[ "${NM_PROBE}" == policy || "${NM_PROBE}" == main ]]; then
+    # The daemon has already completed its ordinary installed-package lifecycle.
+    # Run the separate Xray experiment only in this clean disposable guest.
+    assert_terminal_authority_clean
+    observe_nm_route "${NM_PROBE}"
+    assert_terminal_authority_clean
+    assert_guest_network_baseline_restored
+    record_evidence nm.route_observed pass
+  fi
   FAILURE_CLASS=none
   FAILURE_STEP=none
 }

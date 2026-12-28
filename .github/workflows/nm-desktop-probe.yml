@@ -1,0 +1,83 @@
+name: NetworkManager desktop route experiment
+
+on:
+  push:
+    branches: [research/desktop-nm-probe]
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    name: Natural connectivity (${{ matrix.suite }}, ${{ matrix.variant }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [noble, resolute]
+        variant: [shipped, policy, main]
+    env:
+      CANDIDATE_COMMIT: ${{ github.sha }}
+      DEV_DEB: dist/podlaz_0.0.0~dev-1_linux_amd64.deb
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+          cache-dependency-path: |
+            go.mod
+            packaging/package-toolchain.env
+
+      - name: Install qualification tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends debootstrap jq nftables systemd-container iptables shellcheck
+          bash scripts/ci/install-go-tool.sh nfpm
+
+      - name: Check experiment boundaries
+        run: |
+          python3 -B scripts/e2e/nm_route_probe_test.py
+          shellcheck -x -s bash -P scripts/e2e -e SC1091,SC2024,SC2034,SC2086,SC2155,SC2317,SC2318 scripts/e2e/hosted-synthetic-tun.sh
+          bash scripts/ci/repository-structure.sh --final
+          go test ./scripts/e2e -run '^TestHostedSyntheticTUN' -count=1
+
+      - name: Build exact candidate package
+        env:
+          PODLAZ_COMMIT: ${{ env.CANDIDATE_COMMIT }}
+        run: bash scripts/build-deb.sh
+
+      - name: Observe disposable installed guest
+        env:
+          PODLAZ_E2E_GUEST_SUITE: ${{ matrix.suite }}
+          PODLAZ_E2E_NM_ROUTE_PROBE: ${{ matrix.variant }}
+          E2E_TMP_ROOT: ${{ runner.temp }}/podlaz-nm-private
+          E2E_ARTIFACT_DIR: ${{ runner.temp }}/podlaz-nm-public
+          PODLAZ_E2E_CANDIDATE_COMMIT: ${{ env.CANDIDATE_COMMIT }}
+        run: |
+          set -euo pipefail
+          install -d -m 0700 "${E2E_TMP_ROOT}" "${E2E_ARTIFACT_DIR}"
+          bash scripts/e2e/hosted-synthetic-tun.sh "${DEV_DEB}" | tee "${E2E_TMP_ROOT}/probe.log"
+          bash scripts/e2e/hosted-synthetic-tun.sh validate-report
+          if [[ "${PODLAZ_E2E_NM_ROUTE_PROBE}" == main ]]; then
+            grep -Fxq 'candidate-result=tun-full' "${E2E_TMP_ROOT}/probe.log"
+          fi
+
+      - name: Remove private qualification state
+        if: always()
+        run: sudo -n rm -rf "${RUNNER_TEMP}/podlaz-nm-private"
+
+      - name: Upload normalized lifecycle evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: nm-${{ matrix.suite }}-${{ matrix.variant }}
+          path: ${{ runner.temp }}/podlaz-nm-public/hosted-synthetic-tun.txt
+          if-no-files-found: error
+          retention-days: 7
