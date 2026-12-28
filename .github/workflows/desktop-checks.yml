@@ -1,120 +1,23 @@
-name: Desktop qualification
+name: Dispatch verified soak target
 on:
   push:
     branches: [verify/desktop-stability]
 permissions:
   contents: read
+  actions: write
 jobs:
-  focused:
+  dispatch:
+    if: github.repository == 'AidarKhusainov/podlaz' && github.run_attempt == 1
     runs-on: ubuntu-24.04
-    timeout-minutes: 18
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
-        with:
-          go-version-file: go.mod
-          cache-dependency-path: go.sum
-      - name: Confirm public release reference
+      - name: Confirm exact fix/desktop-protected-lifecycle target and dispatch soak
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          APT_ENABLED: ${{ vars.PODLAZ_APT_PUBLISH_ENABLED == 'true' }}
+          TARGET: 22484e3f23920b873ad0c13b2ab7ecb7e34b5f76
+          BRANCH: fix/desktop-protected-lifecycle
         run: |
-          echo "APT publication enabled: ${APT_ENABLED}"
-          bash scripts/ci/public-apt-release-test.sh
-          bash scripts/ci/public-apt-release.sh
-      - name: Formatting
-        run: |
-          go version
-          gofmt -d internal scripts/e2e
-      - name: Check Go packages and daemon race detector
-        if: ${{ !cancelled() }}
-        run: |
-          go test ./...
-          go test ./internal/daemon -race -count=1
-          go vet ./...
-      - name: Check shell code
-        if: always()
-        run: |
-          bash scripts/e2e/tests/test_tun_package_convergence_cleanup_boundary.sh
-          bash scripts/e2e/tests/test_tun_package_applying_cleanup_boundary.sh
-          shellcheck -x -s bash scripts/ci/public-apt-release*.sh
-          shellcheck -x -s bash -P scripts/e2e -e SC1091,SC2024,SC2034,SC2086,SC2155,SC2317,SC2318 scripts/e2e/public-apt-systemd-guest.sh scripts/e2e/hosted-synthetic-tun.sh
-          bash scripts/ci/install-go-tool.sh actionlint
-          actionlint
-
-  qualify:
-    needs: focused
-    name: Installed synthetic full-TUN
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    env:
-      CANDIDATE_COMMIT: ${{ github.sha }}
-      DEV_DEB: dist/podlaz_0.0.0~dev-1_linux_amd64.deb
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - name: Setup Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
-        with:
-          go-version-file: 'go.mod'
-          cache: true
-          cache-dependency-path: |
-            go.mod
-            packaging/package-toolchain.env
-
-      - name: Install qualification tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends debootstrap jq nftables systemd-container iptables
-          bash scripts/ci/install-go-tool.sh nfpm
-
-      - name: Build exact candidate package
-        env:
-          PODLAZ_COMMIT: ${{ env.CANDIDATE_COMMIT }}
-        run: bash scripts/build-deb.sh
-
-      - name: Scenario contract
-        run: go test ./scripts/e2e -run '^TestHostedSyntheticTUN' -count=1
-
-      - name: Run hosted synthetic full-TUN qualification
-        env:
-          E2E_TMP_ROOT: ${{ runner.temp }}/podlaz-hosted-synthetic-private
-          E2E_ARTIFACT_DIR: ${{ runner.temp }}/podlaz-hosted-synthetic-public
-          PODLAZ_E2E_CANDIDATE_COMMIT: ${{ env.CANDIDATE_COMMIT }}
-          PODLAZ_E2E_PROFILE_TRANSITIONS: "true"
-          PODLAZ_E2E_HOSTED_OFFLINE_DISCONNECT: "true"
-        run: |
-          rm -rf "${E2E_TMP_ROOT}" "${E2E_ARTIFACT_DIR}"
-          install -d -m 0700 "${E2E_TMP_ROOT}" "${E2E_ARTIFACT_DIR}"
-          bash scripts/e2e/hosted-synthetic-tun.sh "${DEV_DEB}"
-
-      - name: Validate public report
-        if: always()
-        env:
-          E2E_TMP_ROOT: ${{ runner.temp }}/podlaz-hosted-synthetic-private
-          E2E_ARTIFACT_DIR: ${{ runner.temp }}/podlaz-hosted-synthetic-public
-          PODLAZ_E2E_PROFILE_TRANSITIONS: "true"
-          PODLAZ_E2E_HOSTED_OFFLINE_DISCONNECT: "true"
-        run: bash scripts/e2e/hosted-synthetic-tun.sh validate-report
-
-      - name: Remove private qualification state
-        if: always()
-        env:
-          E2E_TMP_ROOT: ${{ runner.temp }}/podlaz-hosted-synthetic-private
-        run: sudo -n rm -rf "${E2E_TMP_ROOT}"
-
-      - name: Upload public qualification evidence
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v4
-        with:
-          name: podlaz-hosted-synthetic-tun
-          path: ${{ runner.temp }}/podlaz-hosted-synthetic-public/hosted-synthetic-tun.txt
-          if-no-files-found: error
-          retention-days: 7
-
+          set -euo pipefail
+          test "$(gh api repos/"$GH_REPO"/git/ref/heads/"$BRANCH" --jq .object.sha)" = "$TARGET"
+          gh workflow run hosted-resource-soak.yml --ref "$BRANCH"
