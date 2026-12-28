@@ -30,6 +30,7 @@ jobs:
           go version
           gofmt -d internal scripts/e2e
       - name: Check Go packages and daemon race detector
+        if: ${{ !cancelled() }}
         run: |
           go test ./...
           go test ./internal/daemon -race -count=1
