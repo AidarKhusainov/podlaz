@@ -16,5 +16,5 @@ jobs:
         with:
           go-version-file: go.mod
           cache-dependency-path: go.sum
-      - name: Confirm distinct-server preflight on unmodified replacement path
-        run: go test ./internal/daemon -run '^TestProtectedReplacementCannotInheritAnotherServersBootstrap$' -count=1 -v
+      - name: Verify the previous session is not readmitted as a new handoff
+        run: go test ./internal/daemon -run '^TestRestoringProtectedSessionDoesNotReplayItsOriginalHandoff$' -count=1 -v
