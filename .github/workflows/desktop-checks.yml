@@ -16,7 +16,126 @@ jobs:
         with:
           go-version-file: go.mod
           cache-dependency-path: go.sum
-      - name: Check protection before handoff
+      - name: Confirm public release reference
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          APT_ENABLED: ${{ vars.PODLAZ_APT_PUBLISH_ENABLED == 'true' }}
         run: |
-          gofmt -d internal/daemon
-          go test ./internal/daemon -run 'PrivacyEnvelope|ProtectedReplacement|TunRevalidationLifecycle|ProtectedGeneration|DegradedRebuild' -count=1
+          echo "APT publication enabled: ${APT_ENABLED}"
+          bash scripts/ci/public-apt-release-test.sh
+          bash scripts/ci/public-apt-release.sh
+      - name: Formatting
+        run: |
+          go version
+          gofmt -d internal scripts/e2e
+          test -z "$(gofmt -l .)"
+      - name: Check Go packages and daemon race detector
+        if: ${{ !cancelled() }}
+        run: |
+          go test ./...
+          go test ./internal/daemon -race -count=1
+          go vet ./...
+      - name: Check shell code
+        if: always()
+        run: |
+          bash scripts/e2e/tests/test_tun_package_convergence_cleanup_boundary.sh
+          bash scripts/e2e/tests/test_tun_package_applying_cleanup_boundary.sh
+          shellcheck -x -s bash scripts/ci/public-apt-release*.sh
+          shellcheck -x -s bash -P scripts/e2e -e SC1091,SC2024,SC2034,SC2086,SC2155,SC2317,SC2318 scripts/e2e/public-apt-systemd-guest.sh scripts/e2e/hosted-synthetic-tun.sh
+          bash scripts/ci/install-go-tool.sh actionlint
+          actionlint
+
+  qualify:
+    name: Installed synthetic full-TUN
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CANDIDATE_COMMIT: ${{ github.sha }}
+      DEV_DEB: dist/podlaz_0.0.0~dev-1_linux_amd64.deb
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+          cache-dependency-path: |
+            go.mod
+            packaging/package-toolchain.env
+
+      - name: Install qualification tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends debootstrap jq nftables systemd-container iptables
+          bash scripts/ci/install-go-tool.sh nfpm
+
+      - name: Build exact candidate package
+        env:
+          PODLAZ_COMMIT: ${{ env.CANDIDATE_COMMIT }}
+        run: bash scripts/build-deb.sh
+
+      - name: Scenario contract
+        run: go test ./scripts/e2e -run '^TestHostedSyntheticTUN' -count=1
+
+      - name: Run hosted synthetic full-TUN qualification
+        env:
+          E2E_TMP_ROOT: ${{ runner.temp }}/podlaz-hosted-synthetic-private
+          E2E_ARTIFACT_DIR: ${{ runner.temp }}/podlaz-hosted-synthetic-public
+          PODLAZ_E2E_CANDIDATE_COMMIT: ${{ env.CANDIDATE_COMMIT }}
+          PODLAZ_E2E_PROFILE_TRANSITIONS: "true"
+          PODLAZ_E2E_HOSTED_OFFLINE_DISCONNECT: "true"
+        run: |
+          rm -rf "${E2E_TMP_ROOT}" "${E2E_ARTIFACT_DIR}"
+          install -d -m 0700 "${E2E_TMP_ROOT}" "${E2E_ARTIFACT_DIR}"
+          bash scripts/e2e/hosted-synthetic-tun.sh "${DEV_DEB}"
+
+      - name: Validate public report
+        if: always()
+        env:
+          E2E_TMP_ROOT: ${{ runner.temp }}/podlaz-hosted-synthetic-private
+          E2E_ARTIFACT_DIR: ${{ runner.temp }}/podlaz-hosted-synthetic-public
+          PODLAZ_E2E_PROFILE_TRANSITIONS: "true"
+          PODLAZ_E2E_HOSTED_OFFLINE_DISCONNECT: "true"
+        run: bash scripts/e2e/hosted-synthetic-tun.sh validate-report
+
+      - name: Remove private qualification state
+        if: always()
+        env:
+          E2E_TMP_ROOT: ${{ runner.temp }}/podlaz-hosted-synthetic-private
+        run: sudo -n rm -rf "${E2E_TMP_ROOT}"
+
+      - name: Upload public qualification evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v4
+        with:
+          name: podlaz-hosted-synthetic-tun
+          path: ${{ runner.temp }}/podlaz-hosted-synthetic-public/hosted-synthetic-tun.txt
+          if-no-files-found: error
+          retention-days: 7
+
+
+  public-https-systemd-guest:
+    name: Install and upgrade the signed version currently available from public HTTPS APT
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install guest tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends debootstrap systemd-container gnupg
+      # Public APT Availability independently checks for lag behind the latest release.
+      - name: Match the signed candidate to its GitHub Release before installation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PODLAZ_APT_SIGNING_FINGERPRINT: 7C6F4EF9CDE73501E79CCC63E2F6F280766864C2
+        run: bash scripts/e2e/public-apt-systemd-guest.sh --published-candidate
