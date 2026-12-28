@@ -263,6 +263,7 @@ jobs:
         protocol: [vless, vmess, trojan, shadowsocks, hysteria2]
     env:
       PODLAZ_E2E_SYNTHETIC_PROTOCOL: ${{ matrix.protocol }}
+      PODLAZ_E2E_PROFILE_TRANSITIONS: ${{ matrix.protocol == 'vless' && 'true' || 'false' }}
     steps:
       - name: Checkout exact release tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
