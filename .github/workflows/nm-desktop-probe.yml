@@ -16,7 +16,7 @@ jobs:
       fail-fast: false
       matrix:
         suite: [noble, resolute]
-        variant: [shipped, policy, main]
+        variant: [policy, main, managed]
     env:
       CANDIDATE_COMMIT: ${{ github.sha }}
       DEV_DEB: dist/podlaz_0.0.0~dev-1_linux_amd64.deb
@@ -65,7 +65,7 @@ jobs:
           install -d -m 0700 "${E2E_TMP_ROOT}" "${E2E_ARTIFACT_DIR}"
           bash scripts/e2e/hosted-synthetic-tun.sh "${DEV_DEB}" | tee "${E2E_TMP_ROOT}/probe.log"
           bash scripts/e2e/hosted-synthetic-tun.sh validate-report
-          if [[ "${PODLAZ_E2E_NM_ROUTE_PROBE}" == main ]]; then
+          if [[ "${PODLAZ_E2E_NM_ROUTE_PROBE}" == main || "${PODLAZ_E2E_NM_ROUTE_PROBE}" == managed ]]; then
             grep -Fxq 'candidate-result=tun-full' "${E2E_TMP_ROOT}/probe.log"
           fi
 

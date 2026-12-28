@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 from urllib.parse import urlsplit
-from uuid import UUID
+from uuid import UUID, uuid4
 
 TUN = "pztun0"
 UPLINK = "host0"
@@ -78,6 +78,14 @@ def matches_default(route, table):
             and route.get("metric") == 1 and str(route.get("table", "main")) == table)
 
 
+def has_tun_default(table):
+    # iproute2 suppresses the "dev" field when the kernel dump already
+    # filters by oif. Read all routes to verify the complete tuple ourselves.
+    routes = json.loads(run("ip", "-4", "-j", "route", "show", "table", "all"))
+    defaults = [r for r in routes if r.get("dst") == "default" and r.get("dev") == TUN]
+    return len(defaults) == 1 and matches_default(defaults[0], table)
+
+
 def scoped_dns(link):
     answer = run("resolvectl", "--cache=no", "--interface=" + link, "-4", "query", "example.com")
     for line in answer.splitlines():
@@ -101,13 +109,15 @@ def direct(address):
 def traffic(link):
     stage("dns")
     scoped_dns(link)
+    stage("system-dns")
     run("resolvectl", "flush-caches")
     address = run("getent", "ahostsv4", "example.com").split()[0]
     ipaddress.IPv4Address(address)
-    stage("https")
+    stage("https-route")
     routes = json.loads(run("ip", "-4", "-j", "route", "get", address))
     require(len(routes) == 1 and routes[0]["dev"] == link)
     tx = Path("/sys/class/net", link, "statistics/tx_packets")
+    stage("https")
     before = int(tx.read_text())
     run("curl", "--max-time", "20", "--noproxy", "*", "-4fsS", "-o", "/dev/null", "https://example.com/")
     require(int(tx.read_text()) > before)
@@ -160,6 +170,70 @@ def verify_denial(address):
     require(direct(address) != 0 and count("blocked") > before)
 
 
+def owns_active_l3(rows, uid):
+    selected = [line for line in rows.splitlines()
+                if line.startswith(uid + ":") or line.endswith(":" + TUN)]
+    return selected == [f"{uid}:probe-l3:tun:{TUN}"]
+
+
+def owns_nonpersistent_link(link, identity):
+    info = link.get("linkinfo", {})
+    data = info.get("info_data", {})
+    return (link.get("ifname") == TUN and link.get("ifindex") == identity
+            and link.get("mtu") == 1500 and info.get("info_kind") == "tun"
+            and data.get("type") == "tun" and data.get("persist") is False)
+
+
+def verify_child_link(child, identity):
+    links = json.loads(run("ip", "-j", "-d", "link", "show", "dev", TUN))
+    require(len(links) == 1 and owns_nonpersistent_link(links[0], identity))
+    require(child.poll() is None)
+
+
+def active_l3(uid):
+    return owns_active_l3(run("nmcli", "-t", "-f", "UUID,NAME,TYPE,DEVICE",
+                              "connection", "show", "--active"), uid)
+
+
+def l3_profiles():
+    return run("nmcli", "-t", "-f", "UUID,NAME,TYPE", "connection", "show").splitlines()
+
+
+def activate_l3(child, identity, nameservers):
+    # Reverse the order of the persistent-TUN experiment. Start the unmodified
+    # Xray first, then let NM alone own L3 on that existing nonpersistent link.
+    stage("l3-prepare")
+    verify_child_link(child, identity)
+    uid = str(uuid4())
+    require(not any(row.startswith(uid + ":") or ":probe-l3:" in row for row in l3_profiles()))
+    run("nmcli", "connection", "add", "save", "no", "type", "tun", "ifname", TUN,
+        "con-name", "probe-l3", "connection.uuid", uid, "connection.autoconnect", "no",
+        "tun.mode", "tun", "tun.pi", "no", "ipv4.method", "manual",
+        "ipv4.addresses", "192.0.2.1/30", "ipv4.routes", "0.0.0.0/0", "ipv4.route-metric", "1",
+        "ipv4.dns", ",".join(nameservers), "ipv4.dns-priority", "-30000",
+        "ipv4.dns-search", "~.", "ipv6.method", "disabled")
+    require(l3_profiles().count(f"{uid}:probe-l3:tun") == 1)
+    stage("l3-activate")
+    verify_child_link(child, identity)
+    run("nmcli", "-w", "25", "connection", "up", "uuid", uid, "ifname", TUN)
+    require(active_l3(uid))
+    verify_child_link(child, identity)
+    return uid
+
+
+def relinquish_l3(child, identity, uid):
+    stage("l3-release")
+    verify_child_link(child, identity)
+    require(active_l3(uid))
+    run("nmcli", "-w", "25", "connection", "down", "uuid", uid)
+    verify_child_link(child, identity)
+    require(not active_l3(uid) and l3_profiles().count(f"{uid}:probe-l3:tun") == 1)
+    run("nmcli", "connection", "delete", "uuid", uid)
+    require(not any(row.startswith(uid + ":") for row in l3_profiles()))
+    verify_child_link(child, identity)
+    require(not json.loads(run("ip", "-4", "-j", "route", "show", "table", "all", "dev", TUN)))
+
+
 def candidate(mode):
     # The endpoint is deliberately off-link. Main must select TUN for unbound
     # transport; only a socket really bound to the uplink can reach the server.
@@ -201,38 +275,64 @@ add rule inet {GUARD} output counter drop comment "blocked"
                 require(time.monotonic() < deadline and child.poll() is None)
                 time.sleep(0.05)
             identity = socket.if_nametoindex(TUN)
-            table = "main" if mode == "main" else TABLE
+            table = TABLE if mode == "policy" else "main"
             stage("routing")
-            run("ip", "-4", "addr", "add", "192.0.2.1/30", "dev", TUN)
-            run("ip", "-4", "route", "add", "default", "dev", TUN, "scope", "global", "metric", "1", "table", table)
-            if table == TABLE:
-                run("ip", "-4", "rule", "add", *RULE)
-                owned_rules = run("ip", "-4", "-j", "rule")
-            run("resolvectl", "dns", TUN, *nameservers)
-            run("resolvectl", "domain", TUN, "~.")
-            run("resolvectl", "default-route", TUN, "yes")
+            if mode == "managed":
+                uid = activate_l3(child, identity, nameservers)
+            else:
+                run("ip", "-4", "addr", "add", "192.0.2.1/30", "dev", TUN)
+                run("ip", "-4", "route", "add", "default", "dev", TUN, "scope", "global", "metric", "1", "table", table)
+                if table == TABLE:
+                    run("ip", "-4", "rule", "add", *RULE)
+                    owned_rules = run("ip", "-4", "-j", "rule")
+                run("resolvectl", "dns", TUN, *nameservers)
+                run("resolvectl", "domain", TUN, "~.")
+                run("resolvectl", "default-route", TUN, "yes")
             for phase in ("before", "after"):
                 stage("verify-" + phase)
                 require(child.poll() is None and socket.if_nametoindex(TUN) == identity)
-                defaults = json.loads(run("ip", "-4", "-j", "route", "show", "table", "all", "default", "dev", TUN))
-                require(len(defaults) == 1 and matches_default(defaults[0], table))
+                if mode == "managed":
+                    require(active_l3(uid))
+                    verify_child_link(child, identity)
+                stage("default-" + phase)
+                if phase == "before":
+                    filtered = json.loads(run("ip", "-4", "-j", "route", "show", "table", "all", "default", "dev", TUN))
+                    print("filtered-default-count=" + str(len(filtered)) + " device-present="
+                          + str(any("dev" in row for row in filtered)), flush=True)
+                if mode == "managed" and phase == "before":
+                    # NM applies a temporary +20000 metric while initial
+                    # connectivity is pending. Require actual metric 1 before use.
+                    deadline = time.monotonic() + 30
+                    while not has_tun_default(table):
+                        require(time.monotonic() < deadline)
+                        verify_child_link(child, identity)
+                        time.sleep(0.5)
+                require(has_tun_default(table))
                 for options, want in [((), TUN), (("oif", UPLINK, "mark", str(MARK)), UPLINK)]:
+                    stage(("bound-underlay-" if options else "unbound-default-") + phase)
                     result = json.loads(run("ip", "-4", "-j", "route", "get", uri.hostname, *options))
                     require(len(result) == 1 and result[0]["dev"] == want)
+                stage("transport-count-start")
                 before = count("transport")
                 address = traffic(TUN)
+                stage("transport-count-end")
                 require(count("transport") > before)
                 stage("deny-physical")
                 verify_denial(address)
                 if phase == "before":
                     verdict = observe(TUN, child)
             require(child.poll() is None and socket.if_nametoindex(TUN) == identity)
+            if mode == "managed":
+                relinquish_l3(child, identity, uid)
+                verify_denial(address)
             stage("loss")
             child.kill()
             child.wait(timeout=10)
             require(not Path("/sys/class/net", TUN).exists())
+            stage("loss-denial")
             verify_denial(address)
             if table == TABLE:
+                stage("rule-release")
                 require(run("ip", "-4", "-j", "rule") == owned_rules)
                 run("ip", "-4", "rule", "del", *RULE)
         finally:
@@ -243,7 +343,9 @@ add rule inet {GUARD} output counter drop comment "blocked"
     stage("release")
     require(signature(guard()) == owned)
     run("nft", "delete", "table", "inet", GUARD)
+    stage("physical-control")
     require(direct(address) == 0)
+    stage("physical-restoration")
     wait_uplink()
     return verdict
 
@@ -258,13 +360,16 @@ def main():
     version = run("NetworkManager", "--version").strip()
     require(re.fullmatch(r"1\.\d+\.\d+", version))
     print("nm-version=" + version, flush=True)
+    ip_version = re.search(r"iproute2-(\d+\.\d+\.\d+)", run("ip", "-V"))
+    if ip_version:
+        print("iproute2-version=" + ip_version.group(1), flush=True)
     if mode == "uplink":
         wait_uplink()
     elif mode == "shipped":
         observe("podlaz0")
         require(direct(traffic("podlaz0")) != 0)
     else:
-        require(mode in ("policy", "main"))
+        require(mode in ("policy", "main", "managed"))
         wait_uplink()
         verdict = candidate(mode)
         print("candidate-result=" + verdict, flush=True)

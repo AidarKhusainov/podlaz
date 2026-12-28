@@ -111,7 +111,7 @@ fi
 
 if [[ -n "${NM_PROBE}" ]]; then
   case "${NM_PROBE}:${PODLAZ_E2E_SYNTHETIC_PROTOCOL}:${HOSTED_EXPECT_EXTERNAL_TERMINAL}:${HOSTED_OFFLINE_DISCONNECT}:${PODLAZ_E2E_PROFILE_TRANSITIONS}" in
-    shipped:vless:false:false:false|policy:vless:false:false:false|main:vless:false:false:false) ;;
+    shipped:vless:false:false:false|policy:vless:false:false:false|main:vless:false:false:false|managed:vless:false:false:false) ;;
     *) fail "invalid NetworkManager experiment" ;;
   esac
   EVIDENCE_KEYS+=(nm.route_observed)
@@ -1754,7 +1754,7 @@ run_scenario() {
   run_clean_recovery
   record_evidence tun.recovery_clean pass
   qualify_systemd259_reconnect
-  if [[ "${NM_PROBE}" == policy || "${NM_PROBE}" == main ]]; then
+  if [[ "${NM_PROBE}" == policy || "${NM_PROBE}" == main || "${NM_PROBE}" == managed ]]; then
     # The daemon has already completed its ordinary installed-package lifecycle.
     # Run the separate Xray experiment only in this clean disposable guest.
     assert_terminal_authority_clean

@@ -25,6 +25,18 @@ class NaturalConnectivity(unittest.TestCase):
                 self.assertFalse(probe.matches_default({**route, key: bad}, table))
 
     @patch.object(probe, "run")
+    def test_inventory_keeps_unfiltered_device_identity(self, run):
+        run.return_value = '[{"dev":"host0","dst":"default","metric":100},' \
+                           '{"dev":"pztun0","dst":"default","metric":1}]'
+        self.assertTrue(probe.has_tun_default("main"))
+        self.assertNotIn("dev", run.call_args.args)
+        for body in ['[{"dst":"default","metric":1}]',
+                     '[{"dev":"pztun0","dst":"default","metric":1},'
+                     '{"dev":"pztun0","dst":"default","metric":2}]']:
+            run.return_value = body
+            self.assertFalse(probe.has_tun_default("main"))
+
+    @patch.object(probe, "run")
     def test_check_bound_dns_link_and_answer_together(self, run):
         run.return_value = "example.com: 192.0.2.1 -- link: pztun0\n"
         probe.scoped_dns("pztun0")
@@ -33,6 +45,24 @@ class NaturalConnectivity(unittest.TestCase):
             run.return_value = answer
             with self.assertRaises(probe.ProbeError):
                 probe.scoped_dns("pztun0")
+
+    def test_l3_activation_requires_exact_active_profile_and_external_tun(self):
+        identity = "c745fb00-24d2-48bc-8558-56c06063d1a2"
+        exact = f"{identity}:probe-l3:tun:pztun0"
+        self.assertTrue(probe.owns_active_l3(exact, identity))
+        for bad in ["", exact.replace("probe-l3", "foreign"), exact.replace("pztun0", "pztun1"),
+                    exact + "\n" + exact, exact + "\nforeign:other:tun:pztun0",
+                    exact.replace(identity, "other")]:
+            self.assertFalse(probe.owns_active_l3(bad, identity))
+
+    def test_rejects_replaced_persistent_or_unrelated_links(self):
+        live = {"ifindex": 9, "ifname": "pztun0", "mtu": 1500,
+                "linkinfo": {"info_kind": "tun", "info_data": {"type": "tun", "persist": False}}}
+        self.assertTrue(probe.owns_nonpersistent_link(live, 9))
+        for bad in [{"ifindex": 8}, {"ifname": "unrelated"},
+                    {"linkinfo": {"info_kind": "tun", "info_data": {"type": "tun", "persist": True}}},
+                    {"linkinfo": {"info_kind": "tun", "info_data": {"type": "tun"}}}]:
+            self.assertFalse(probe.owns_nonpersistent_link({**live, **bad}, 9))
 
     def test_reject_foreign_guard_even_when_the_name_matches(self):
         source = {"nftables": [{"table": {"handle": 2}}, {"rule": {"handle": 4,
