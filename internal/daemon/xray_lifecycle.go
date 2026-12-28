@@ -36,6 +36,9 @@ type XrayManager struct {
 	snapshotCollector           tunSnapshotCollector
 	allocationEvidenceCollector func(context.Context) (netsnapshot.TunAllocationEvidence, error)
 
+	diagnosticMu     sync.Mutex
+	latestTunFailure *tunFailureRecord
+
 	mu       sync.Mutex
 	cmd      *exec.Cmd
 	done     chan struct{}

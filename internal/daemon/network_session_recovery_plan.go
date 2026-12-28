@@ -14,6 +14,7 @@ import (
 )
 
 type networkSessionAuthoritySnapshot struct {
+	state             *networkSessionState // Current schema only. Never projected to the public API.
 	intent            networkSessionIntent
 	protectionPresent bool
 	legacyMigration   bool
@@ -135,6 +136,7 @@ func inspectCurrentBootNetworkSessionAuthority(continuation networkSessionContin
 			return networkSessionAuthoritySnapshot{}, false, nil
 		}
 		return networkSessionAuthoritySnapshot{
+			state:             &state,
 			intent:            state.Intent,
 			protectionPresent: state.Protection != nil,
 			recoveryEpoch:     state.RecoveryEpoch,

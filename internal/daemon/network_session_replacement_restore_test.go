@@ -1,13 +1,115 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
 	"reflect"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/AidarKhusainov/podlaz/internal/api"
+	netexecutor "github.com/AidarKhusainov/podlaz/internal/network/executor"
+	"github.com/AidarKhusainov/podlaz/internal/tundiag"
 )
+
+func connectFailureJournal(t *testing.T, request api.ConnectRequest, err error) map[string]string {
+	t.Helper()
+	var output bytes.Buffer
+	writer := log.Writer()
+	log.SetOutput(&output)
+	defer log.SetOutput(writer)
+	logConnectFailure(request, err)
+	line := output.String()
+	if strings.Contains(line, "private") || strings.Contains(line, "example.test") || strings.Contains(line, "foreign0") {
+		t.Fatalf("journal exposed private command, profile or diagnostic detail: %q", line)
+	}
+	fields := make(map[string]string)
+	for _, field := range strings.Fields(line) {
+		if name, value, ok := strings.Cut(field, "="); ok {
+			fields[name] = value
+		}
+	}
+	return fields
+}
+
+func TestFailedSwitchJournalKeepsCandidateAndRestoreEvidenceSeparate(t *testing.T) {
+	continuation := newNetworkSessionContinuationStore(t.TempDir(), fixedBootID("boot-a"))
+	previous := testContinuationRequest()
+	if err := continuation.Save(previous); err != nil {
+		t.Fatal(err)
+	}
+	protection := testArmedPrivacyProtection()
+	if err := continuation.stateStore().SetProtection(&protection); err != nil {
+		t.Fatal(err)
+	}
+	target := previous
+	target.Handoff = api.HandoffReplacePodlaz
+	target.Profile.ID = "private-target"
+	_, scopedErr := (netexecutor.ResolvedScopedQueryVerifier{Runner: wrongLinkReplayRunner{}}).Query(
+		context.Background(), "podlaz0", 7, "private.example.test")
+	if scopedErr == nil {
+		t.Fatal("expected scoped command to reject a different link")
+	}
+	summary := tunFailureDiagnosticSummary{
+		PrimaryClassification: tundiag.ClassDNSUDPFailure,
+		ReportPath:            "/run/podlaz/diagnostics/tun-last.json",
+		Persisted:             true,
+	}
+	restoreErr := newTunVerificationError("resolved-link-query", "private restore", scopedErr)
+	for _, tc := range []struct {
+		name        string
+		candidate   error
+		phase       string
+		report      string
+		diagnostics string
+	}{
+		{"untyped candidate", errors.New("private rejection"), "connectivity-verify", "unavailable", "unknown"},
+		{"typed candidate", withTunRollbackCompleted(withTunFailureDiagnosticSummary(
+			newTunVerificationError("system-resolver", "private candidate", errSystemResolverFailure), summary)),
+			"system-resolver-verify", "superseded", "dns_udp_failure"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spy := &previousReconnectFailureSpy{
+				store:       continuation.stateStore(),
+				target:      target.Profile.ID,
+				targetCause: tc.candidate,
+				restoreErr: withTunFailurePhase("privacy-connectivity-verify", "restore", "failed",
+					withTunFailureDiagnosticSummary(restoreErr, summary)),
+			}
+			_, err := newNetworkSessionLifecycle(spy, continuation).Connect(context.Background(), target)
+			if !errors.Is(err, tc.candidate) || !errors.Is(err, scopedErr) || daemonAPIHTTPStatusCode(err) != 503 {
+				t.Fatalf("candidate or restore failure lost: %v", err)
+			}
+			fields := connectFailureJournal(t, target, err)
+			for key, want := range map[string]string{
+				"phase":                      tc.phase,
+				"rollback_status":            "completed",
+				"connectivity_pass":          "initial",
+				"dns_query_cause":            "unknown",
+				"dns_query_elapsed_ms":       "unknown",
+				"tun_report_status":          tc.report,
+				"tun_report_location":        "unknown",
+				"tun_primary_classification": tc.diagnostics,
+				"previous_restore":           "failed",
+				"restore_phase":              "resolved-link-query-verify",
+				"restore_rollback_status":    "failed",
+				"restore_connectivity_pass":  "protected",
+				"restore_dns_query_cause":    "link-not-matched",
+				"restore_tun_report_status":  "saved",
+			} {
+				if got := fields[key]; got != want {
+					t.Errorf("journal %s=%q, want %q (all fields: %v)", key, got, want, fields)
+				}
+			}
+			if ms, err := strconv.ParseInt(fields["restore_dns_query_elapsed_ms"], 10, 64); err != nil || ms < 0 {
+				t.Fatalf("expected measured scoped command duration: %v", fields)
+			}
+		})
+	}
+}
 
 func TestNetworkSessionLifecycleFailedProtectedReplacementReconnectsPreviousDataPlane(t *testing.T) {
 	runtimeDir := t.TempDir()
@@ -37,6 +139,9 @@ func TestNetworkSessionLifecycleFailedProtectedReplacementReconnectsPreviousData
 	_, err := lifecycle.Connect(context.Background(), target)
 	if !errors.Is(err, inner.targetErr) {
 		t.Fatalf("replacement error=%v, want target failure", err)
+	}
+	if got := connectFailureJournal(t, target, err)["previous_restore"]; got != "completed" {
+		t.Fatalf("successful previous-generation restore reported as %q", got)
 	}
 	wantCalls := []string{"profile-replacement", "profile-example"}
 	if !reflect.DeepEqual(inner.calls, wantCalls) {
@@ -137,8 +242,12 @@ func TestNetworkSessionLifecycleExplicitStopCancelsInFlightPreviousDataPlaneRest
 		t.Fatalf("persist explicit stop during previous data-plane restore: %v", err)
 	}
 	close(continuePrevious)
-	if err := <-connectDone; !errors.Is(err, targetErr) {
+	err := <-connectDone
+	if !errors.Is(err, targetErr) {
 		t.Fatalf("replacement result=%v, want original target failure", err)
+	}
+	if got := connectFailureJournal(t, target, err)["previous_restore"]; got != "stopped" {
+		t.Fatalf("interrupted previous-generation restore reported as %q", got)
 	}
 	if !errors.Is(inner.previousContextErr, context.Canceled) {
 		t.Fatalf("in-flight previous data-plane restore context=%v, want cancellation from explicit stop", inner.previousContextErr)

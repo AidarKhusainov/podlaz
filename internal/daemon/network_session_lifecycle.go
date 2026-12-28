@@ -112,9 +112,11 @@ func (l *networkSessionLifecycle) Connect(ctx context.Context, request api.Conne
 		return response, errors.Join(connectErr, restoreErr)
 	}
 	if replacementAttempt {
-		if restoreErr := l.restorePreviousDataPlane(ctx, previous); restoreErr != nil {
-			return response, protectedPreviousGenerationRestoreError{cause: errors.Join(connectErr, restoreErr)}
+		restored, restoreErr := l.restorePreviousDataPlane(ctx, previous)
+		if restoreErr != nil {
+			return response, protectedPreviousGenerationRestoreError{candidate: connectErr, restore: restoreErr}
 		}
+		connectErr = replacementCandidateError{cause: connectErr, restored: restored}
 	}
 	if reasonErr := l.publishTerminalConnectReason(ctx, request, connectErr, previousExists); reasonErr != nil {
 		return response, errors.Join(connectErr, reasonErr)

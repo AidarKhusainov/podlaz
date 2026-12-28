@@ -75,6 +75,11 @@ scoped `Signed-By` keyring. Key or signature mismatches stop installation; do
 not bypass APT signature verification.
 
 After setup, `apt-cache policy podlaz` should show a `stable/main` candidate.
+GitHub Releases can show a newer version while the signed APT update is
+being verified or deployed. Run `sudo apt update` and compare the candidate
+with `plz version`. If you need the newer version immediately, use the
+verified GitHub Release package above.
+
 The repository includes `arm64` packages, but equivalent native runtime
 qualification is not claimed.
 

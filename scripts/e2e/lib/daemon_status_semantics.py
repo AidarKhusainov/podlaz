@@ -106,7 +106,7 @@ def clean_inactive(status: dict) -> bool:
     )
 
 
-def terminal_inactive(status: dict) -> bool:
+def terminal_inactive(status: dict, reason: str = "vpn_restore_failed") -> bool:
     txs = transactions(status)
     active_id = str(status.get("active_transaction_id") or "")
     committed_count = sum(
@@ -119,7 +119,7 @@ def terminal_inactive(status: dict) -> bool:
         and active_id == ""
         and committed_count == 0
         and not has_cleanup_required(txs)
-        and status.get("terminal_reason") == "vpn_restore_failed"
+        and status.get("terminal_reason") == reason
     )
 
 
@@ -270,6 +270,8 @@ def main() -> int:
             matched = clean_inactive(status)
         elif target == "terminal-inactive":
             matched = terminal_inactive(status)
+        elif target == "failed-connect-inactive":
+            matched = terminal_inactive(status, "vpn_connect_failed")
         else:
             return 2
     except (OSError, ValueError, json.JSONDecodeError):

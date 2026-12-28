@@ -2,7 +2,10 @@
 // daemon-side TUN probes and CLI renderers.
 package tundiag
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 const (
 	SchemaVersion = 1
@@ -213,6 +216,18 @@ func (r Report) HasFailures() bool {
 func (r Report) Probe(id string) (ProbeResult, bool) {
 	for _, probe := range r.Probes {
 		if probe.ID == id {
+			return probe, true
+		}
+	}
+	return ProbeResult{}, false
+}
+
+// LifecycleFailure returns the initiating failure, independently of the
+// priority assigned to additional diagnostic probes.
+func (r Report) LifecycleFailure() (ProbeResult, bool) {
+	for _, probe := range r.Probes {
+		if probe.Layer == LayerSession && probe.Status == ProbeFail &&
+			(probe.ID == "lifecycle-failure" || strings.HasPrefix(probe.ID, "lifecycle-failure-")) {
 			return probe, true
 		}
 	}

@@ -29,6 +29,8 @@ type tunDiagnosticInput struct {
 	metadataError  string
 	failurePhase   string
 	rollbackStatus string
+
+	directIPv6Blocked func(context.Context, string, string) bool
 }
 
 func (m *XrayManager) TunDiagnostics(ctx context.Context) tundiag.Report {
@@ -37,9 +39,8 @@ func (m *XrayManager) TunDiagnostics(ctx context.Context) tundiag.Report {
 	coreRunning := m.cmd != nil
 	m.mu.Unlock()
 
-	store := tundiag.Store{RuntimeDir: m.runtimeDir()}
 	if state.Connection != "active" || state.Mode != planner.ModeTun {
-		if report, _, err := store.Load(); err == nil {
+		if report, ok := m.lastTunDiagnosticReport(); ok {
 			return report
 		}
 		return tundiag.Finalize(tundiag.Report{
@@ -80,8 +81,13 @@ func (m *XrayManager) TunDiagnostics(ctx context.Context) tundiag.Report {
 	serverEndpoint, serverName := tunDiagnosticServerMetadata(transaction)
 	snapshot := m.collectTunSnapshot(ctx, tunSnapshotOptionsForState(state))
 	return m.runAndPersistTunDiagnostics(ctx, tunDiagnosticInput{
-		state: state, coreRunning: coreRunning, plan: plan, snapshot: snapshot,
-		serverEndpoint: serverEndpoint, serverName: serverName,
+		state:             state,
+		coreRunning:       coreRunning,
+		plan:              plan,
+		snapshot:          snapshot,
+		serverEndpoint:    serverEndpoint,
+		serverName:        serverName,
+		directIPv6Blocked: m.directIPv6Blocked,
 	})
 }
 
@@ -96,7 +102,7 @@ func (m *XrayManager) runAndPersistTunDiagnostics(ctx context.Context, input tun
 	return report
 }
 
-func (m *XrayManager) runAndPersistTunFailureDiagnostics(ctx context.Context, input tunDiagnosticInput, cause error) (tundiag.Report, bool) {
+func (m *XrayManager) runAndPersistTunFailureDiagnostics(ctx context.Context, input tunDiagnosticInput, cause error) tunFailureDiagnosticSummary {
 	report := tundiag.Runner{}.Run(ctx, tunDiagnosticBase(input), tundiag.PreRollbackProbes(buildPhaseAwareTunDiagnosticAdapters(input)))
 	if input.metadataError != "" {
 		report = appendTunInternalDiagnosticFailure(report, "transaction-metadata", input.metadataError)
@@ -105,10 +111,13 @@ func (m *XrayManager) runAndPersistTunFailureDiagnostics(ctx context.Context, in
 	if cause != nil {
 		report.Errors = append(report.Errors, "TUN lifecycle failure: "+cause.Error())
 	}
-	return m.persistTunDiagnosticReport(tundiag.Finalize(report))
+	return m.persistTunFailureReport(tundiag.Finalize(report))
 }
 
 func (m *XrayManager) persistTunDiagnosticReport(report tundiag.Report) (tundiag.Report, bool) {
+	m.diagnosticMu.Lock()
+	defer m.diagnosticMu.Unlock()
+	m.latestTunFailure = nil
 	path, err := (tundiag.Store{RuntimeDir: m.runtimeDir()}).Save(report)
 	if err != nil {
 		report.ReportPath = ""
@@ -157,16 +166,7 @@ func (m *XrayManager) collectTunFailureDiagnostics(ctx context.Context, transact
 	diagnosticCtx, cancel := context.WithTimeout(ctx, tunFailureDiagnosticRunTimeout)
 	defer cancel()
 	input.snapshot = m.collectTunSnapshot(diagnosticCtx, tunSnapshotOptionsForState(state))
-	report, persisted := m.runAndPersistTunFailureDiagnostics(diagnosticCtx, input, cause)
-	classification := report.PrimaryClassification
-	if classification == "" {
-		classification = tundiag.ClassInternalDiagnosticError
-	}
-	return tunFailureDiagnosticSummary{
-		PrimaryClassification: classification,
-		ReportPath:            report.ReportPath,
-		Persisted:             persisted,
-	}
+	return m.runAndPersistTunFailureDiagnostics(diagnosticCtx, input, cause)
 }
 
 func tunLifecycleDiagnosticFailurePhase(cause error) string {
@@ -174,27 +174,14 @@ func tunLifecycleDiagnosticFailurePhase(cause error) string {
 	if errors.As(cause, &mutationErr) && strings.TrimSpace(mutationErr.Phase()) != "" {
 		return mutationErr.Phase()
 	}
+	if phase := tunVerificationPhase(cause); phase != "" {
+		return phase + "-verify"
+	}
+	var stage tunFailurePhaseError
+	if errors.As(cause, &stage) {
+		return stage.phase
+	}
 	return "connectivity-verify"
-}
-
-func (m *XrayManager) finalizeTunFailureDiagnosticRollback(ctx context.Context, summary tunFailureDiagnosticSummary, status string) {
-	if !summary.Persisted || strings.TrimSpace(summary.ReportPath) == "" {
-		return
-	}
-	finalizeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), tunDiagnosticFinalizeTimeout)
-	defer cancel()
-	select {
-	case <-finalizeCtx.Done():
-		return
-	default:
-	}
-	store := tundiag.Store{RuntimeDir: m.runtimeDir()}
-	report, _, err := store.Load()
-	if err != nil {
-		return
-	}
-	report.RollbackStatus = strings.TrimSpace(status)
-	_, _ = store.Save(report)
 }
 
 func tunDiagnosticBase(input tunDiagnosticInput) tundiag.Report {

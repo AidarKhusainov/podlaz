@@ -52,6 +52,33 @@ func TestTunDNSReadinessVerifierRejectsReplacementDuringScopedQuery(t *testing.T
 	if err == nil || !errors.Is(err, ErrResolvedLinkQueryFailure) || !errors.Is(err, ErrTunLinkIdentityMismatch) {
 		t.Fatalf("expected replacement-race scoped-query failure, got %v", err)
 	}
+	if cause := ResolvedScopedQueryFailureCause(err); cause != ResolvedScopedCauseIdentityChanged {
+		t.Fatalf("replacement during lookup misclassified: %q", cause)
+	}
+	if _, measured := ResolvedScopedQueryElapsed(err); !measured {
+		t.Fatal("lost successful scoped query timing when post-query identity changed")
+	}
+	runner.assertDone()
+}
+
+func TestScopedDNSPostQueryInspectionFailureDoesNotInventLinkReplacement(t *testing.T) {
+	steps := successfulAddressVerifyCommands(7)
+	steps = append(steps, commandResult(
+		[]string{"resolvectl", "--cache=no", "--interface=7", "-4", "query", "example.test"},
+		CommandResult{Stdout: "example.test: 192.0.2.1 -- link: podlaz0\n"},
+		nil,
+	), linkCommandResult(7, "", context.DeadlineExceeded))
+	runner := &scriptedRunner{t: t, steps: steps}
+	_, err := (TunDNSReadinessVerifier{Runner: runner}).VerifyScoped(context.Background(), boundAddressPlanForTest(), "example.test")
+	if !errors.Is(err, ErrResolvedLinkQueryFailure) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("post-query inspection must fail closed with the actual inspection error: %v", err)
+	}
+	if cause := ResolvedScopedQueryFailureCause(err); cause != "" {
+		t.Fatalf("successful query followed by inconclusive inspection mislabeled as %q", cause)
+	}
+	if _, measured := ResolvedScopedQueryElapsed(err); !measured {
+		t.Fatal("lost query timing after inconclusive inspection")
+	}
 	runner.assertDone()
 }
 
@@ -66,6 +93,9 @@ func TestTunDNSReadinessVerifierRequiresExactAddressBeforeScopedQuery(t *testing
 	_, err := (TunDNSReadinessVerifier{Runner: runner}).VerifyScoped(context.Background(), plan, "example.com")
 	if err == nil || !errors.Is(err, ErrResolvedLinkNotReady) {
 		t.Fatalf("expected missing-address readiness failure, got %v", err)
+	}
+	if _, measured := ResolvedScopedQueryElapsed(err); measured {
+		t.Fatal("pre-query readiness failure must not report query timing")
 	}
 	runner.assertDone()
 }
@@ -117,6 +147,9 @@ func TestResolvedScopedQueryFailureCausesAreBounded(t *testing.T) {
 			}
 			if got := ResolvedScopedQueryFailureCause(err); got != tc.want {
 				t.Fatalf("DNS cause=%q, want %q", got, tc.want)
+			}
+			if elapsed, measured := ResolvedScopedQueryElapsed(err); !measured || elapsed < 0 {
+				t.Fatalf("missing query duration for %q: %v", tc.want, elapsed)
 			}
 		})
 	}
@@ -170,6 +203,9 @@ func TestResolvedScopedQueryDistinguishesCommandDeadlineFromFailure(t *testing.T
 			}
 			if got := ResolvedScopedQueryFailureCause(err); got != tc.cause {
 				t.Fatalf("scoped DNS cause=%q, want %q", got, tc.cause)
+			}
+			if elapsed, measured := ResolvedScopedQueryElapsed(errors.Join(errors.New("other error"), err)); !measured || elapsed < 0 {
+				t.Fatalf("missing query duration for %q: %v", tc.cause, elapsed)
 			}
 		})
 	}

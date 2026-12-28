@@ -77,11 +77,12 @@ func TestFullTunnelTransactionRunnerCapturesNetworkFailureDiagnosticsBeforeRollb
 						Persisted:             true,
 					}
 				},
-				finalizeFailureDiagnostics: func(_ context.Context, summary tunFailureDiagnosticSummary, status string) {
+				finalizeFailureDiagnostics: func(_ context.Context, summary tunFailureDiagnosticSummary, status string) tunFailureDiagnosticSummary {
 					if !summary.Persisted || status != "completed" {
 						t.Fatalf("unexpected diagnostic finalization: summary=%#v status=%q", summary, status)
 					}
 					events = append(events, "finalize-"+status)
+					return summary
 				},
 			}
 

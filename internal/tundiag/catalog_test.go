@@ -32,3 +32,16 @@ func TestStandardProbeGraphSkipsNameDependentLayersAfterResolutionFailure(t *tes
 		}
 	}
 }
+
+func TestNegativeDNSProbeUsesAbsoluteReservedName(t *testing.T) {
+	target, ok := FindTarget("dns-system-nxdomain")
+	if !ok || target.Host != "podlaz-diagnostic.invalid." {
+		t.Fatalf("negative DNS query may be expanded with search domains: %#v", target)
+	}
+	for _, probe := range StandardProbes(ProbeAdapters{}) {
+		if probe.Definition.ID == "dns-nxdomain-integrity" && probe.Definition.Target == target.Host {
+			return
+		}
+	}
+	t.Fatal("negative DNS probe and catalog target differ")
+}
