@@ -34,6 +34,7 @@ mapfile -t e2e_test_scripts < <(
 )
 
 shellcheck -x -s bash "${core_scripts[@]}"
+bash scripts/ci/public-apt-release-test.sh
 bash scripts/ci/install-script-test.sh
 bash scripts/ci/install-deb-script-test.sh
 bash scripts/ci/validate-installed-status-test.sh

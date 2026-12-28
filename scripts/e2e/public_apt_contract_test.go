@@ -50,11 +50,22 @@ func TestPublicAPTSmokeRunsAfterDeploymentAndDaily(t *testing.T) {
 	for _, required := range []string{
 		"  schedule:", "  workflow_dispatch:", "environment: apt-production",
 		"PODLAZ_APT_SIGNING_FINGERPRINT", "bash scripts/ci/public-apt-smoke.sh",
-		`version="${version#v}"`,
-		`[[ ! "${version}" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]`,
+		"bash scripts/ci/public-apt-release.sh",
+		"PODLAZ_APT_CURRENT_COMMIT: ${{ needs.resolve.outputs.commit }}",
+		"PODLAZ_APT_CURRENT_SHA256: ${{ needs.resolve.outputs.digest }}",
 	} {
 		if !strings.Contains(d, required) {
 			t.Errorf("daily verification missing: %q", required)
 		}
+	}
+	if strings.Count(d, "PODLAZ_APT_EXPECTED_VERSION: ${{ needs.resolve.outputs.version }}") != 2 {
+		t.Fatal("smoke and installed upgrade must use the same release version")
+	}
+	guest, err := os.ReadFile("public-apt-systemd-guest.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(guest), `CURRENT_VERSION="${PODLAZ_APT_EXPECTED_VERSION:?`) {
+		t.Fatal("guest must use the requested release instead of a historical pin")
 	}
 }

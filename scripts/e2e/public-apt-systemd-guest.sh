@@ -9,7 +9,7 @@ MACHINE="podlaz-public-apt"
 APT_URL="https://aidarkhusainov.github.io/podlaz/apt"
 EXPECTED_FINGERPRINT="7C6F4EF9CDE73501E79CCC63E2F6F280766864C2"
 PREVIOUS_VERSION="0.2.42"
-CURRENT_VERSION="0.2.47"
+CURRENT_VERSION="${PODLAZ_APT_EXPECTED_VERSION:?Exact published release version required}"
 PREVIOUS_COMMIT="6e933a9f1b471c83ba884ee1f0569286f1dafdce"
 PREVIOUS_SHA256="62acca173c0618ef3c13c7bdd810a128d42fd8c9df38d951dfb314167e2659da"
 : "${PODLAZ_APT_CURRENT_COMMIT:?Exact published release commit required}"
@@ -18,6 +18,7 @@ PREVIOUS_SHA256="62acca173c0618ef3c13c7bdd810a128d42fd8c9df38d951dfb314167e2659d
 
 fail() { printf 'public-apt-guest: %s\n' "$*" >&2; exit 1; }
 [[ "$(printf %s "${PODLAZ_APT_SIGNING_FINGERPRINT}" | tr "[:lower:]" "[:upper:]")" == "${EXPECTED_FINGERPRINT}" ]] || fail "unexpected production signing fingerprint"
+[[ "${CURRENT_VERSION}" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]] || fail "invalid release version"
 [[ "${PODLAZ_APT_CURRENT_COMMIT}" =~ ^[a-f0-9]{40}$ ]] || fail "invalid release commit"
 [[ "${PODLAZ_APT_CURRENT_SHA256}" =~ ^[a-f0-9]{64}$ ]] || fail "invalid release package digest"
 
@@ -65,7 +66,8 @@ guest /bin/bash -lc "printf 'Types: deb\\nURIs: %s\\nSuites: stable\\nComponents
 guest apt-get update
 guest apt-cache policy podlaz | grep -F "${APT_URL}" >/dev/null || fail "HTTPS origin absent"
 guest apt-cache policy podlaz | grep -F "${PREVIOUS_VERSION}" >/dev/null || fail "baseline missing from public index"
-guest apt-cache policy podlaz | grep -F "${CURRENT_VERSION}" >/dev/null || fail "candidate missing from public index"
+candidate="$(guest apt-cache policy podlaz | awk '/Candidate:/ {print $2}')"
+[[ "${candidate}" == "${CURRENT_VERSION}" ]] || fail "expected ${CURRENT_VERSION} in public index, got ${candidate}"
 
 for version in "${PREVIOUS_VERSION}" "${CURRENT_VERSION}"; do
   guest /bin/bash -lc "mkdir -p /tmp/podlaz-apt-packages && cd /tmp/podlaz-apt-packages && apt-get download 'podlaz=${version}'"
