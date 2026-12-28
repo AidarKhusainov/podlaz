@@ -1,0 +1,39 @@
+name: Desktop qualification
+on:
+  push:
+    branches: [verify/desktop-stability]
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Confirm public release reference
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          APT_ENABLED: ${{ vars.PODLAZ_APT_PUBLISH_ENABLED == 'true' }}
+        run: |
+          echo "APT publication enabled: ${APT_ENABLED}"
+          bash scripts/ci/public-apt-release-test.sh
+          bash scripts/ci/public-apt-release.sh
+      - name: Formatting
+        run: |
+          go version
+          gofmt -d internal scripts/e2e
+      - name: Verify touched Go packages
+        run: go test ./internal/daemon ./internal/network/executor ./internal/tundiag ./internal/app/cli ./scripts/e2e
+      - name: Check shell code
+        if: always()
+        run: |
+          shellcheck -x -s bash scripts/ci/public-apt-release*.sh scripts/e2e/public-apt-systemd-guest.sh
+          bash scripts/ci/install-go-tool.sh actionlint
+          actionlint
