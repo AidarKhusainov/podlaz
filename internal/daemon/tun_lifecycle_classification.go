@@ -65,6 +65,13 @@ func tunLifecycleFailureClassification(phase string, cause error) tundiag.Classi
 	case errors.Is(cause, errSystemResolverFailure):
 		return tundiag.ClassSystemResolverFailure
 	}
+	switch tunVerificationPhase(cause) {
+	case "route", "dns-route":
+		return tundiag.ClassRouteFailure
+	case "tcp":
+		// The lifecycle TCP check does not target the doctor's fixed port 443.
+		return tundiag.ClassNetworkVerifyFailure
+	}
 	switch strings.TrimSpace(phase) {
 	case "network-apply":
 		return tundiag.ClassNetworkApplyFailure

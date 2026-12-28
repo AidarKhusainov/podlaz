@@ -46,7 +46,10 @@ func TestRunAndPersistTunDiagnosticsDetectsMissingTunThroughProductionPath(t *te
 	input.snapshot.TunDevices = nil
 	installProductionTunDiagnosticCommandRunner(t, nil)
 
-	report := (&XrayManager{RuntimeDir: t.TempDir()}).runAndPersistTunDiagnostics(context.Background(), input)
+	report := (&XrayManager{RuntimeDir: t.TempDir(), state: input.state}).runAndPersistTunDiagnostics(context.Background(), input)
+	if report.ReportPath == "" {
+		t.Fatal("live doctor did not save its current transaction evidence")
+	}
 	assertProbeClassification(t, report, "session", tundiag.ClassOwnershipMismatch)
 }
 
