@@ -1,3 +1,5 @@
+import json
+import struct
 import unittest
 from unittest.mock import patch
 
@@ -99,6 +101,83 @@ class NaturalConnectivity(unittest.TestCase):
         self.assertEqual(probe.signature(source), probe.signature(changed))
         changed["nftables"][1]["rule"]["handle"] = 5
         self.assertNotEqual(probe.signature(source), probe.signature(changed))
+
+    def test_loss_observer_requires_deletion_and_detects_transient_recreation(self):
+        def link(kind, index):
+            name = b"pztun0\0"
+            body = struct.pack("=BBHiIIHH", 0, 0, 0, index, 0, 0, 4 + len(name), 3) + name + b"\0"
+            return struct.pack("=IHHII", 16 + len(body), kind, 0, 0, 0) + body
+
+        deleted = link(17, 7)
+        probe.verify_loss_events([link(16, 7), deleted], 7)
+        for records in [[], [deleted[:-1]], [link(17, 9)], [deleted + link(16, 9)],
+                        [deleted, link(16, 7)], [deleted, deleted]]:
+            with self.assertRaises(probe.ProbeError):
+                probe.verify_loss_events(records, 7)
+
+    @patch.object(probe, "run")
+    def test_loss_requires_no_stale_routes_resolver_or_active_connection(self, run):
+        baseline = "Link 2 (host0):"
+        for stale in ("none", "multipath", "dns", "index", "active", "unknown", "persistent"):
+            links = [{"ifindex": 2, "ifname": "host0"}]
+            routes = []
+            if stale == "persistent":
+                links.append({"ifindex": 9, "ifname": "pztun0",
+                              "linkinfo": {"info_data": {"persist": True}}})
+            if stale == "multipath":
+                routes.append({"nexthops": [{"dev": "pztun0"}]})
+            dns = {"dns": baseline + "\nLink 8 (pztun0):", "index": baseline + "\nLink 7 (foreign):",
+                   "unknown": ""}.get(stale, baseline)
+            run.side_effect = [json.dumps(links), json.dumps(routes), "[]", dns, baseline, baseline,
+                               "ours:probe-l3:tun:--" if stale == "active" else ""]
+            if stale in ("persistent", "unknown"):
+                with self.assertRaises(probe.ProbeError):
+                    probe.lost_l3_clean(7, "ours")
+            else:
+                self.assertEqual(probe.lost_l3_clean(7, "ours"), stale == "none")
+
+    @patch.object(probe, "run")
+    def test_profile_requires_unsaved_unique_owner_and_exact_uuid(self, run):
+        uid = "c745fb00-24d2-48bc-8558-56c06063d1a2"
+        path = "/org/freedesktop/NetworkManager/Settings/2"
+        attributes = {"id": "probe-l3", "uuid": uid, "type": "tun",
+                      "interface-name": "pztun0", "autoconnect": False}
+        settings = {"connection": {key: {"data": value} for key, value in attributes.items()}}
+        def reply(data):
+            return json.dumps({"data": [data]})
+        temp = "/run/NetworkManager/system-connections/probe-l3.nmconnection"
+        for saved, filename in [(True, ""), (False, "foreign"), (False, temp.replace("/run/", "/etc/")),
+                                (False, ""), (False, temp)]:
+            run.side_effect = [reply(":1.7"), reply(path), reply({"Unsaved": {"data": not saved},
+                               "Filename": {"data": filename}}), reply(settings)]
+            if saved or filename not in ("", temp):
+                with self.assertRaises(probe.ProbeError):
+                    probe.memory_profile(uid)
+            else:
+                self.assertEqual(probe.memory_profile(uid), (":1.7", path, (settings, filename)))
+
+    @patch.object(probe, "l3_profiles", return_value=[])
+    @patch.object(probe, "run")
+    @patch.object(probe, "memory_profile")
+    def test_refuses_to_delete_active_or_changed_profile(self, memory, run, _):
+        expected = (":1.7", "/org/freedesktop/NetworkManager/Settings/2", ({"id": "probe-l3"}, ""))
+        for current, active in [(expected, "ours:probe-l3:tun:pztun0"),
+                                (expected, "their:other:tun:pztun0"),
+                                ((":1.8", *expected[1:]), ""),
+                                ((expected[0], "/other", expected[2]), ""),
+                                ((*expected[:2], {}), "")]:
+            run.reset_mock()
+            run.return_value = active
+            memory.return_value = current
+            with self.assertRaises(probe.ProbeError):
+                probe.delete_memory_profile("ours", expected)
+            self.assertFalse(any("Delete" in call.args for call in run.call_args_list))
+        run.return_value = ""
+        memory.return_value = expected
+        probe.delete_memory_profile("ours", expected)
+        deletes = [call.args for call in run.call_args_list if "Delete" in call.args]
+        self.assertEqual(deletes, [("busctl", "--system", "call", *expected[:2],
+                                    "org.freedesktop.NetworkManager.Settings.Connection", "Delete")])
 
 
 if __name__ == "__main__":

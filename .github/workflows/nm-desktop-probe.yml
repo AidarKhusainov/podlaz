@@ -9,14 +9,14 @@ permissions:
 
 jobs:
   compare:
-    name: Natural connectivity (${{ matrix.suite }}, ${{ matrix.variant }})
+    name: Managed TUN fault (${{ matrix.suite }}, ${{ matrix.variant }})
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         suite: [noble, resolute]
-        variant: [managed]
+        variant: [managed-loss, activation-race]
     env:
       CANDIDATE_COMMIT: ${{ github.sha }}
       DEV_DEB: dist/podlaz_0.0.0~dev-1_linux_amd64.deb
@@ -43,7 +43,7 @@ jobs:
 
       - name: Check experiment boundaries
         run: |
-          python3 -B scripts/e2e/nm_route_probe_test.py
+          python3 -B -m unittest discover -s scripts/e2e -p 'nm_*_test.py'
           shellcheck -x -s bash -P scripts/e2e -e SC1091,SC2024,SC2034,SC2086,SC2155,SC2317,SC2318 scripts/e2e/hosted-synthetic-tun.sh
           bash scripts/ci/repository-structure.sh --final
           go test ./scripts/e2e -run '^TestHostedSyntheticTUN' -count=1
@@ -65,9 +65,12 @@ jobs:
           install -d -m 0700 "${E2E_TMP_ROOT}" "${E2E_ARTIFACT_DIR}"
           bash scripts/e2e/hosted-synthetic-tun.sh "${DEV_DEB}" | tee "${E2E_TMP_ROOT}/probe.log"
           bash scripts/e2e/hosted-synthetic-tun.sh validate-report
-          if [[ "${PODLAZ_E2E_NM_ROUTE_PROBE}" == main || "${PODLAZ_E2E_NM_ROUTE_PROBE}" == managed ]]; then
-            grep -Fxq 'candidate-result=tun-full' "${E2E_TMP_ROOT}/probe.log"
-          fi
+          case "${PODLAZ_E2E_NM_ROUTE_PROBE}" in
+            managed-loss) result=managed-loss-clean ;;
+            activation-race) result=race-characterized ;;
+            *) exit 1 ;;
+          esac
+          grep -Fxq "candidate-result=${result}" "${E2E_TMP_ROOT}/probe.log"
 
       - name: Remove private qualification state
         if: always()

@@ -4,7 +4,9 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import socket
+import struct
 import subprocess as sp
 import sys
 import tempfile
@@ -20,6 +22,9 @@ GUARD = "pz_route_research"
 RULE = ["pref", "101", "not", "fwmark", str(MARK), "lookup", TABLE]
 XRAY = "/usr/lib/podlaz/xray"
 STAGE = "preflight"
+NM = "org.freedesktop.NetworkManager"
+SETTINGS = "/org/freedesktop/NetworkManager/Settings"
+CONNECTION = NM + ".Settings.Connection"
 
 
 class ProbeError(Exception):
@@ -246,7 +251,53 @@ def l3_profiles():
     return run("nmcli", "-t", "-f", "UUID,NAME,TYPE", "connection", "show").splitlines()
 
 
-def activate_l3(child, identity, nameservers):
+def bus_reply(*args):
+    value, = json.loads(run("busctl", "--system", "--json=short", "call", *args))["data"]
+    return value
+
+
+def manager_owner():
+    owner = bus_reply("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                      "GetNameOwner", "s", NM)
+    require(re.fullmatch(r":\d+\.\d+", owner))
+    return owner
+
+
+def memory_profile(uid):
+    owner = manager_owner()
+    path = bus_reply(owner, SETTINGS, NM + ".Settings", "GetConnectionByUuid", "s", uid)
+    require(re.fullmatch(SETTINGS + r"/\d+", path))
+    properties = bus_reply(owner, path, "org.freedesktop.DBus.Properties", "GetAll", "s", CONNECTION)
+    # NM's keyfile plugin backs in-memory profiles with /run files.
+    # Never accept a saved profile or an unrelated/shadowing filename.
+    filename = properties["Filename"]["data"]
+    prefix = "/run/NetworkManager/system-connections/probe-l3"
+    require(properties["Unsaved"]["data"] is True and
+            filename in ("", prefix + ".nmconnection", prefix + "-" + uid + ".nmconnection"))
+    settings = bus_reply(owner, path, CONNECTION, "GetSettings")
+    connection = settings["connection"]
+    for key, value in (("id", "probe-l3"), ("uuid", uid), ("type", "tun"),
+                       ("interface-name", TUN), ("autoconnect", False)):
+        require(connection[key]["data"] == value)
+    # NM updates its last-success timestamp during activation.
+    connection.pop("timestamp", None)
+    return owner, path, (settings, filename)
+
+
+def detached(uid):
+    rows = run("nmcli", "-t", "-f", "UUID,NAME,TYPE,DEVICE", "connection", "show", "--active")
+    return not any(row.startswith(uid + ":") or row.endswith(":" + TUN) for row in rows.splitlines())
+
+
+def delete_memory_profile(uid, expected):
+    require(detached(uid) and memory_profile(uid) == expected)
+    owner, path, (_, filename) = expected
+    run("busctl", "--system", "call", owner, path, CONNECTION, "Delete")
+    require(not any(row.startswith(uid + ":") for row in l3_profiles()))
+    require(not filename or not os.path.lexists(filename))
+
+
+def prepare_l3(child, identity, nameservers):
     # Reverse the order of the persistent-TUN experiment. Start the unmodified
     # Xray first, then let NM alone own L3 on that existing nonpersistent link.
     stage("l3-prepare")
@@ -263,6 +314,11 @@ def activate_l3(child, identity, nameservers):
         "ipv4.dns", ",".join(nameservers), "ipv4.dns-priority", "-30000",
         "ipv4.dns-search", "~.", "ipv6.method", "disabled")
     require(l3_profiles().count(f"{uid}:probe-l3:tun") == 1)
+    return uid
+
+
+def activate_l3(child, identity, nameservers):
+    uid = prepare_l3(child, identity, nameservers)
     stage("l3-activate")
     verify_child_link(child, identity)
     run("nmcli", "-w", "25", "connection", "up", "uuid", uid, "ifname", TUN)
@@ -284,6 +340,112 @@ def relinquish_l3(child, identity, uid):
     require(not json.loads(run("ip", "-4", "-j", "route", "show", "table", "all", "dev", TUN)))
 
 
+def verify_loss_events(records, identity):
+    # RTMGRP_LINK is subscribed before SIGKILL. A final link dump alone
+    # cannot exclude a short-lived replacement between observations.
+    deleted = False
+    for data in records:
+        offset = 0
+        while offset < len(data):
+            require(len(data) - offset >= 32)  # nlmsghdr + ifinfomsg
+            length, kind = struct.unpack_from("=IH", data, offset)
+            end = offset + length
+            require(32 <= length and end <= len(data) and kind in (16, 17))  # NEWLINK, DELLINK
+            index, = struct.unpack_from("=i", data, offset + 20)
+            attr = offset + 32
+            name = None
+            while attr < end:
+                require(end - attr >= 4)
+                size, key = struct.unpack_from("=HH", data, attr)
+                require(size >= 4 and attr + size <= end)
+                if key == 3:  # IFLA_IFNAME
+                    name = data[attr + 4:attr + size].rstrip(b"\0")
+                attr += (size + 3) & ~3
+            require(name)
+            if name == TUN.encode() or index == identity:
+                require(name == TUN.encode() and index == identity and not deleted)
+                deleted = kind == 17
+            offset += (length + 3) & ~3
+    require(deleted)
+
+
+def loss_events(observer):
+    observer.setblocking(False)
+    while True:
+        try:
+            data, _, flags, sender = observer.recvmsg(65536)
+        except BlockingIOError:
+            return
+        require(sender[0] == 0 and not flags & socket.MSG_TRUNC)
+        yield data
+
+
+def lost_l3_clean(identity, uid):
+    links = json.loads(run("ip", "-j", "-d", "link", "show"))
+    recreated = [link for link in links if link["ifindex"] == identity or link["ifname"] == TUN]
+    if recreated:
+        persistent = any(link.get("linkinfo", {}).get("info_data", {}).get("persist") is True
+                         for link in recreated)
+        print(f"loss-link-present=true persistent={persistent}", flush=True)
+        raise ProbeError
+    routes = []
+    for family in ("-4", "-6"):
+        routes.extend(json.loads(run("ip", family, "-j", "route", "show", "table", "all")))
+    orphan = any(hop.get("dev") in (TUN, f"if{identity}") for route in routes
+                 for hop in [route, *route.get("nexthops", [])])
+    stale_dns = False
+    for query in ("dns", "domain", "default-route"):
+        lines = run("resolvectl", query).splitlines()
+        require(any(f"({UPLINK}):" in row for row in lines))
+        stale_dns |= any(f"({TUN}):" in row or re.match(rf"^Link\s+{identity}\b", row)
+                         for row in lines)
+    inactive = detached(uid)
+    print(f"loss-link-present=false orphan-route={orphan} stale-dns={stale_dns} detached={inactive}", flush=True)
+    return not orphan and not stale_dns and inactive
+
+
+def managed_loss(child, identity, uid, address, owned):
+    stage("loss-authority")
+    expected = memory_profile(uid)
+    with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, socket.NETLINK_ROUTE) as observer:
+        observer.bind((0, 1))  # RTMGRP_LINK
+        check_managed_default(child, identity, uid, "loss")
+        require(signature(guard()) == owned)
+        verify_child_link(child, identity)
+        stage("loss-while-active")
+        child.kill()
+        require(child.wait(timeout=10) == -signal.SIGKILL)
+        stage("loss-convergence")
+        deadline = time.monotonic() + 10
+        while not lost_l3_clean(identity, uid):
+            require(time.monotonic() < deadline)
+            time.sleep(0.25)
+        stage("loss-denial")
+        verify_denial(address)
+        require(signature(guard()) == owned and lost_l3_clean(identity, uid))
+        stage("loss-profile-release")
+        delete_memory_profile(uid, expected)
+        stage("loss-profile-denial")
+        verify_denial(address)
+        require(lost_l3_clean(identity, uid))
+        stage("loss-link-history")
+        verify_loss_events(loss_events(observer), identity)
+        print("loss-original-deleted=true recreated=false", flush=True)
+    return "managed-loss-clean"
+
+
+def release_guard(owned, address, verdict):
+    # A failed check leaves protection armed until the guest is destroyed.
+    stage("release")
+    require(signature(guard()) == owned)
+    run("nft", "delete", "table", "inet", GUARD)
+    stage("physical-control")
+    require(direct(address) == 0)
+    stage("physical-restoration")
+    wait_uplink()
+    return verdict
+
+
 def candidate(mode):
     # The endpoint is deliberately off-link. Main must select TUN for unbound
     # transport; only a socket really bound to the uplink can reach the server.
@@ -303,6 +465,9 @@ def candidate(mode):
     }
     nameservers = run("resolvectl", "dns", UPLINK).split(": ", 1)[1].split()
     require(nameservers and all(ipaddress.IPv4Address(ns) for ns in nameservers))
+    managed = mode in ("managed", "managed-loss")
+    if mode == "activation-race":
+        address = str(ipaddress.IPv4Address(run("getent", "ahostsv4", "example.com").split()[0]))
     stage("arm")
     # create is exclusive. No direct DNS or connectivity-check exception.
     run("nft", "-f", "-", stdin=f"""
@@ -325,9 +490,15 @@ add rule inet {GUARD} output counter drop comment "blocked"
                 require(time.monotonic() < deadline and child.poll() is None)
                 time.sleep(0.05)
             identity = socket.if_nametoindex(TUN)
+            if mode == "activation-race":
+                import nm_activation_race
+                verdict = nm_activation_race.exercise(child, identity, nameservers, owned, address)
+                require(child.poll() is not None and not Path("/sys/class/net", TUN).exists())
+                verify_denial(address)
+                return release_guard(owned, address, verdict)
             table = TABLE if mode == "policy" else "main"
             stage("routing")
-            if mode == "managed":
+            if managed:
                 uid = activate_l3(child, identity, nameservers)
             else:
                 run("ip", "-4", "addr", "add", "192.0.2.1/30", "dev", TUN)
@@ -342,13 +513,13 @@ add rule inet {GUARD} output counter drop comment "blocked"
                 stage("verify-" + phase)
                 require(child.poll() is None and socket.if_nametoindex(TUN) == identity)
                 stage("default-" + phase)
-                if mode == "managed":
+                if managed:
                     check_managed_default(child, identity, uid, phase)
                 elif phase == "before":
                     filtered = json.loads(run("ip", "-4", "-j", "route", "show", "table", "all", "default", "dev", TUN))
                     print("filtered-default-count=" + str(len(filtered)) + " device-present="
                           + str(any("dev" in row for row in filtered)), flush=True)
-                if mode != "managed":
+                if not managed:
                     require(has_tun_default(table))
                 for options, want in [((), TUN), (("oif", UPLINK, "mark", str(MARK)), UPLINK)]:
                     stage(("bound-underlay-" if options else "unbound-default-") + phase)
@@ -361,6 +532,9 @@ add rule inet {GUARD} output counter drop comment "blocked"
                 require(count("transport") > before)
                 stage("deny-physical")
                 verify_denial(address)
+                if mode == "managed-loss":
+                    verdict = managed_loss(child, identity, uid, address, owned)
+                    return release_guard(owned, address, verdict)
                 if phase == "before":
                     verdict = observe(TUN, child)
             require(child.poll() is None and socket.if_nametoindex(TUN) == identity)
@@ -381,15 +555,7 @@ add rule inet {GUARD} output counter drop comment "blocked"
             if child.poll() is None:
                 child.kill()
                 child.wait(timeout=10)
-    # A failed check leaves protection armed until the guest is destroyed.
-    stage("release")
-    require(signature(guard()) == owned)
-    run("nft", "delete", "table", "inet", GUARD)
-    stage("physical-control")
-    require(direct(address) == 0)
-    stage("physical-restoration")
-    wait_uplink()
-    return verdict
+    return release_guard(owned, address, verdict)
 
 
 def main():
@@ -411,13 +577,14 @@ def main():
         observe("podlaz0")
         require(direct(traffic("podlaz0")) != 0)
     else:
-        require(mode in ("policy", "main", "managed"))
+        require(mode in ("policy", "main", "managed", "managed-loss", "activation-race"))
         wait_uplink()
         verdict = candidate(mode)
         print("candidate-result=" + verdict, flush=True)
 
 
 if __name__ == "__main__":
+    sys.modules.setdefault("nm_route_probe", sys.modules[__name__])
     try:
         main()
     except Exception as exc:
