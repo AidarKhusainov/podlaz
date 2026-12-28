@@ -59,6 +59,53 @@ func TestTunRevalidationLifecyclePublishesRevalidatingDuringTunReplaceAndRestore
 	assertTunHealth(t, runtime.Health(), api.TunHealthVerified, 1, "")
 }
 
+func TestTunRevalidationLifecycleRechecksUnprovenReplacement(t *testing.T) {
+	for _, stage := range []string{"unchanged", "incomplete swap"} {
+		t.Run(stage, func(t *testing.T) {
+			ctx := context.Background()
+			store, plan := seededPrivacyReplacementState(t)
+			pending, _, err := store.Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cause := errors.New("private nftables inspection failure")
+			var failure error = protectedReplacementCleanupError{cause: cause}
+			if stage == "unchanged" {
+				plan.ServerBypass.Destination = "192.0.2.10/32"
+				envelope := privacyEnvelopeLifecycle{store: store, executor: &privacyEnvelopeExecutorStub{verifyErr: cause}}
+				failure = envelope.PrepareReplacement(ctx, plan)
+			}
+			if err := store.RestoreReplacement(); err != nil {
+				t.Fatal(err)
+			}
+			spy := &protectedPrivacyFailureSpy{err: withTunFailurePhase("privacy-envelope-replace", "", "not-started", failure)}
+			runtime := newTunRevalidationRuntime(nil, nil)
+			runtime.restoreHealth(&api.TunHealthStatus{State: api.TunHealthVerified, NetworkGeneration: 3})
+			var events []tunRevalidationTrigger
+			health := tunRevalidationLifecycle{
+				lifecycle: spy, runtime: runtime,
+				schedule: func(trigger tunRevalidationTrigger) { events = append(events, trigger) },
+			}
+			lifecycle := newNetworkSessionLifecycle(health, newNetworkSessionContinuationStore(store.runtimeDir, fixedBootID("boot-a")))
+			_, err = lifecycle.Connect(ctx, pending.Request)
+			if !errors.Is(err, cause) || daemonAPIHTTPStatusCode(err) != 503 || len(spy.calls) != 1 {
+				t.Fatalf("unproven protection must block handoff and replay: calls=%v err=%v", spy.calls, err)
+			}
+			assertTunHealth(t, runtime.Health(), api.TunHealthRevalidating, 3, api.TunHealthUplinkRevalidating)
+			if len(events) != 1 || events[0] != tunRevalidationTriggerSourceResync {
+				t.Fatalf("expected one fresh observation, got %v", events)
+			}
+			current, exists, err := store.Load()
+			if err != nil || !exists || current.Protection == nil || (current.Replacement != nil) != (stage == "incomplete swap") {
+				t.Fatalf("unexpected rollback authority after %s: pending=%v err=%v", stage, current.Replacement != nil, err)
+			}
+			if stage == "unchanged" && current.Request.Profile.ID != pending.Replacement.PreviousRequest.Profile.ID {
+				t.Fatal("unstarted handoff lost the previous request")
+			}
+		})
+	}
+}
+
 type issue245TransitionLifecycle struct {
 	runtime    *tunRevalidationRuntime
 	connectErr error

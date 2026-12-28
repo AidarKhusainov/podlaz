@@ -151,6 +151,32 @@ func TestDelayedLiveDoctorCannotReplaceNewerRollbackEvidence(t *testing.T) {
 	}
 }
 
+func TestLiveDoctorCannotDisplacePendingTerminalRollbackForSameTransaction(t *testing.T) {
+	manager := NewXrayManager(t.TempDir())
+	input := productionTunDiagnosticInput()
+	manager.state = input.state
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // Skip the probes while exercising the real save and finalization paths.
+	summary := manager.runAndPersistTunFailureDiagnostics(ctx, tunDiagnosticInput{
+		state: input.state, failurePhase: "route-verify", rollbackStatus: "pending",
+	}, newTunVerificationError("route", "route failed", errors.New("unavailable")))
+	if !summary.Persisted {
+		t.Fatal("terminal diagnostics were not saved")
+	}
+	// Terminal handling collects evidence while the doomed transaction
+	// is still active, before disconnect has retired its identity.
+	late := manager.runAndPersistTunDiagnostics(ctx, input)
+	if _, ok := late.Probe("session-changed"); !ok || late.ReportPath != "" {
+		t.Fatalf("same-transaction live result was advertised during rollback: %#v", late)
+	}
+	manager.state = xrayState{}
+	summary = manager.finalizeTunFailureDiagnosticRollback(ctx, summary, "completed")
+	current := manager.TunDiagnostics(ctx)
+	if !summary.Persisted || current.Historical || current.FailurePhase != "route-verify" || current.RollbackStatus != "completed" {
+		t.Fatalf("live doctor displaced terminal rollback evidence: %#v", current)
+	}
+}
+
 func TestProtectedFailureReportSeparatesScopedLookupFromSupplementaryProbe(t *testing.T) {
 	_, scoped := (netexecutor.ResolvedScopedQueryVerifier{Runner: wrongLinkReplayRunner{}}).Query(
 		context.Background(), "podlaz0", 7, "private.example.test")

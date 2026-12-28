@@ -1,23 +1,20 @@
-name: Dispatch verified soak target
+name: Desktop qualification
 on:
   push:
     branches: [verify/desktop-stability]
 permissions:
   contents: read
-  actions: write
 jobs:
-  dispatch:
-    if: github.repository == 'AidarKhusainov/podlaz' && github.run_attempt == 1
+  focused:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 18
     steps:
-      - name: Confirm exact fix/desktop-protected-lifecycle target and dispatch soak
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TARGET: 22484e3f23920b873ad0c13b2ab7ecb7e34b5f76
-          BRANCH: fix/desktop-protected-lifecycle
-        run: |
-          set -euo pipefail
-          test "$(gh api repos/"$GH_REPO"/git/ref/heads/"$BRANCH" --jq .object.sha)" = "$TARGET"
-          gh workflow run hosted-resource-soak.yml --ref "$BRANCH"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Check protection before handoff
+        run: go test ./internal/daemon -run '^(TestPrivacyEnvelopeUnchangedReplacementRequiresLiveProof|TestTunRevalidationLifecycleRechecksUnprovenReplacement)$' -count=1

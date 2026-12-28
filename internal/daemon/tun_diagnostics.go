@@ -117,15 +117,16 @@ func (m *XrayManager) runAndPersistTunFailureDiagnostics(ctx context.Context, in
 func (m *XrayManager) persistTunDiagnosticReport(report tundiag.Report, transactionID string) (tundiag.Report, bool) {
 	m.diagnosticMu.Lock()
 	defer m.diagnosticMu.Unlock()
-	// A live doctor can outlast the session it inspected. Check the original
-	// identity (the report already redacts it) before replacing the latest slot.
+	// A live doctor can outlast the session it inspected. Automatic teardown
+	// also reserves the slot before disconnect retires the active identity.
 	current, _ := m.activeTunRuntimeIdentity()
-	if transactionID == "" || current.TransactionID != transactionID || current.Connection != "active" || current.Mode != planner.ModeTun {
+	pending := m.latestTunFailure != nil && m.latestTunFailure.rollback == "pending"
+	if pending || transactionID == "" || current.TransactionID != transactionID || current.Connection != "active" || current.Mode != planner.ModeTun {
 		report.ReportPath = ""
 		report.Probes = append(report.Probes, tundiag.ProbeResult{
 			ID: "session-changed", Layer: tundiag.LayerSession, Status: tundiag.ProbeFail,
 			Classification: tundiag.ClassSessionMetadataInconsistent,
-			Error:          "TUN session changed during diagnostics. Results were not saved.",
+			Error:          "TUN session changed or entered rollback during diagnostics. Results were not saved.",
 		})
 		return tundiag.Finalize(report), false
 	}
