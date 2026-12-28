@@ -1,9 +1,9 @@
-name: Dispatch verified soak target
+name: Dispatch verified release target
 on:
   push:
     branches: [verify/desktop-stability]
 permissions:
-  contents: read
+  contents: write
   actions: write
 jobs:
   dispatch:
@@ -11,13 +11,16 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Confirm exact fix/desktop-protected-lifecycle target and dispatch soak
+      - name: Confirm exact master target and dispatch release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TARGET: 71c3e8d72ce04880cc1d6da2fd307832bc8d281e
-          BRANCH: fix/desktop-protected-lifecycle
+          TARGET: d5ca91303671172af23bc96244ab4fee66c8b79c
+          BRANCH: master
+          TAG: v0.2.50
         run: |
           set -euo pipefail
           test "$(gh api repos/"$GH_REPO"/git/ref/heads/"$BRANCH" --jq .object.sha)" = "$TARGET"
-          gh workflow run hosted-resource-soak.yml --ref "$BRANCH"
+          gh api --method POST repos/"$GH_REPO"/git/refs -f "ref=refs/tags/$TAG" -f "sha=$TARGET" --silent
+          test "$(gh api repos/"$GH_REPO"/git/ref/tags/"$TAG" --jq .object.sha)" = "$TARGET"
+          gh workflow run release.yml --ref "$TAG" -f "tag=$TAG"
