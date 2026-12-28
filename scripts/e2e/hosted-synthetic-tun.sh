@@ -1426,14 +1426,18 @@ qualify_scoped_dns_rollback() {
   mark_failure fixture transition.dns_fault
   resolver_pid="$(guest_exec systemctl show -p MainPID --value systemd-resolved.service)"
   [[ "${resolver_pid}" =~ ^[1-9][0-9]*$ ]] || return 1
-  resolver_uid="$(guest_exec awk '/^Uid:/ {print $3}' "/proc/${resolver_pid}/status")"
+  resolver_uid="$(guest_exec cat "/proc/${resolver_pid}/status" | awk '/^Uid:/ {print $3}')"
   [[ "${resolver_uid}" =~ ^[1-9][0-9]*$ && "${resolver_uid}" == "$(guest_exec id -u systemd-resolve)" ]] || return 1
   guest_exec nft create table ip pzsynt_dns_fault
   guest_exec nft 'add chain ip pzsynt_dns_fault output { type filter hook output priority 10; }'
   guest_exec nft "add rule ip pzsynt_dns_fault output oifname \"podlaz0\" meta skuid ${resolver_uid} meta l4proto { tcp, udp } th dport 53 counter drop"
   mark_failure product transition.scoped_dns_rollback
   assert_rejected_profile "${selector}" none
-  guest_exec jq -e '.failure_phase == "resolved-link-query-verify"' /run/podlaz/diagnostics/tun-last.json >/dev/null
+  guest_exec jq -e '
+    .failure_phase == "resolved-link-query-verify" and
+    any(.probes[]; .id == "lifecycle-failure-connectivity-verify" and .status == "fail" and
+        .duration_ms > 0 and (.failure_phase == "command-timeout" or .failure_phase == "command-failure"))
+  ' /run/podlaz/diagnostics/tun-last.json >/dev/null
   guest_exec nft -j list chain ip pzsynt_dns_fault output |
     jq -e '[.nftables[] | .rule.expr[]? | .counter.packets? // empty] | length == 1 and .[0] > 0' >/dev/null
   guest_exec nft delete table ip pzsynt_dns_fault

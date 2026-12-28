@@ -12,7 +12,7 @@ gh() {
     "release view") printf '%s\n' v1.2.3 ;;
     # An annotated tag object and its underlying commit have distinct IDs.
     "api repos/example/podlaz/git/ref/tags/v1.2.3") printf '%040d\n' 43 ;;
-    "api repos/example/podlaz/commits/tags/v1.2.3")
+    "api repos/example/podlaz/commits/refs/tags/v1.2.3")
       [[ "$3" == --jq && "$4" == .sha ]] || return 1
       printf '%040d\n' 42
       ;;
