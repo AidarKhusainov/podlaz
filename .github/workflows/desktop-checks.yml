@@ -1,61 +1,151 @@
-name: Check published desktop packages
+name: Check live upgrades to published v0.2.50
 on:
   push:
     branches: [verify/desktop-stability]
+
 permissions:
   contents: read
   attestations: read
+
 jobs:
-  verify:
+  upgrade:
+    if: github.repository == 'AidarKhusainov/podlaz'
+    name: Active full-TUN from ${{ matrix.version }} to 0.2.50
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: '0.2.47'
+            commit: 4d92d2619480a93fcf0ac5e2834dcf31fc595312
+            sha256: 87b06fafc0afffced9274c00db5d29fb30635d6386fdfbd51863ccab3476ff15
+          - version: '0.2.49'
+            commit: b2627e35046b8561d30787f025029bc2ddab9aa5
+            sha256: ba8e9dfe3cbcf94b4989bd65fe5055791ac6f9a60ba4137d0a3005febe17f449
+    env:
+      PODLAZ_E2E_PREVIOUS_VERSION: ${{ matrix.version }}
+      PODLAZ_E2E_PREVIOUS_COMMIT: ${{ matrix.commit }}
+      PODLAZ_E2E_PREVIOUS_SHA256: ${{ matrix.sha256 }}
+      PODLAZ_E2E_CANDIDATE_COMMIT: d5ca91303671172af23bc96244ab4fee66c8b79c
+      RELEASE_SHA256: 15fee5ee0d8331ff8a82b5b3de46694d6e84b86d202fc4b4b09ff641875b23ec
     steps:
-      - name: Verify the five published assets and provenance
+      - name: Checkout the verified release commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.PODLAZ_E2E_CANDIDATE_COMMIT }}
+          persist-credentials: false
+
+      - name: Confirm both immutable releases, checksums and attestations
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TARGET: d5ca91303671172af23bc96244ab4fee66c8b79c
-          TAG: v0.2.50
         run: |
           set -euo pipefail
-          test "$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq .object.sha)" = "$TARGET"
-          test "$(gh release view --json tagName --jq .tagName)" = "$TAG"
-          mkdir -p published
-          gh release download "$TAG" --dir published
-          cd published
-          expected=(SHA256SUMS podlaz_0.2.50_linux_{amd64,arm64}.{deb,tar.gz})
-          test "$(find . -maxdepth 1 -type f | wc -l)" = 5
-          test "$(wc -l < SHA256SUMS)" = 4
-          for asset in "${expected[@]}"; do
-            test -s "$asset"
-            gh attestation verify "$asset" -R "$GH_REPO" >/dev/null
-            if [[ "$asset" != SHA256SUMS ]]; then
-              awk -v file="$asset" '$2 == file {n++} END {exit n!=1}' SHA256SUMS
-            fi
-          done
-          sha256sum --strict -c SHA256SUMS
-          sha256sum SHA256SUMS
-          for arch in amd64 arm64; do
-            package="podlaz_0.2.50_linux_$arch.deb"
-            test "$(dpkg-deb --field "$package" Architecture)" = "$arch"
-            test "$(dpkg-deb --field "$package" Version)" = 0.2.50
-          done
-          dpkg-deb -x podlaz_0.2.50_linux_amd64.deb unpacked
-          unpacked/usr/bin/podlaz version | grep -Fx "podlaz version 0.2.50"
-      - name: Observe signed public APT channel independently
+          test "$(git rev-parse HEAD)" = "$PODLAZ_E2E_CANDIDATE_COMMIT"
+          fetch_release_package() {
+            local version="$1" commit="$2" digest="$3"
+            local asset="podlaz_${version}_linux_amd64.deb" dir="$RUNNER_TEMP/package-$version"
+            test "$(gh api "repos/$GH_REPO/commits/refs/tags/v$version" --jq .sha)" = "$commit"
+            mkdir -m 0700 "$dir"
+            gh release download "v$version" --dir "$dir" --pattern "$asset" --pattern SHA256SUMS
+            (
+              cd "$dir"
+              test "$(awk -v file="$asset" '$2 == file { print $1 }' SHA256SUMS)" = "$digest"
+              printf '%s  %s\n' "$digest" "$asset" | sha256sum --strict -c -
+              gh attestation verify "$asset" -R "$GH_REPO" >/dev/null
+              gh attestation verify SHA256SUMS -R "$GH_REPO" >/dev/null
+              test "$(dpkg-deb --field "$asset" Version)" = "$version"
+              test "$(dpkg-deb --field "$asset" Architecture)" = amd64
+              test "$(dpkg-deb --field "$asset" Package)" = podlaz
+            )
+          }
+          fetch_release_package "$PODLAZ_E2E_PREVIOUS_VERSION" "$PODLAZ_E2E_PREVIOUS_COMMIT" "$PODLAZ_E2E_PREVIOUS_SHA256"
+          fetch_release_package 0.2.50 "$PODLAZ_E2E_CANDIDATE_COMMIT" "$RELEASE_SHA256"
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Install qualification tools and run the scenario contract
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends debootstrap jq nftables systemd-container iptables
+          go test ./scripts/e2e -run '^TestHostedPackageHistory' -count=1
+
+      - name: Upgrade through the installed-package harness with the current source CLI
         env:
-          ENABLED: ${{ vars.PODLAZ_APT_PUBLISH_ENABLED == 'true' }}
+          E2E_TMP_ROOT: ${{ runner.temp }}/podlaz-maintained-upgrade-private
+          E2E_ARTIFACT_DIR: ${{ runner.temp }}/podlaz-maintained-upgrade-public
         run: |
           set -euo pipefail
-          echo "APT publication enabled: $ENABLED"
-          base=https://aidarkhusainov.github.io/podlaz/apt
-          fingerprint=7C6F4EF9CDE73501E79CCC63E2F6F280766864C2
-          curl -fsSL --proto '=https' "$base/podlaz-archive-keyring.gpg" -o key.gpg
-          test "$(gpg --batch --show-keys --with-colons key.gpg | awk -F: '$1=="fpr"{print $10;exit}')" = "$fingerprint"
-          sudo install -m 0644 key.gpg /etc/apt/keyrings/podlaz-release-check.gpg
-          printf 'Types: deb\nURIs: %s\nSuites: stable\nComponents: main\nArchitectures: amd64\nSigned-By: /etc/apt/keyrings/podlaz-release-check.gpg %s\n' "$base" "$fingerprint" | sudo tee /etc/apt/sources.list.d/podlaz-release-check.sources >/dev/null
-          sudo apt-get -o Dir::Etc::sourcelist=sources.list.d/podlaz-release-check.sources -o Dir::Etc::sourceparts=- -o APT::Update::Error-Mode=any update
-          apt-cache policy podlaz
-          candidate="$(apt-cache policy podlaz | awk '/Candidate:/ {print $2}')"
-          [[ "$candidate" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]
-          if [[ "$candidate" != 0.2.50 ]]; then echo "::warning::APT candidate $candidate lags GitHub v0.2.50"; fi
+          install -d -m 0700 "$E2E_TMP_ROOT" "$E2E_ARTIFACT_DIR"
+          previous="$RUNNER_TEMP/package-$PODLAZ_E2E_PREVIOUS_VERSION/podlaz_${PODLAZ_E2E_PREVIOUS_VERSION}_linux_amd64.deb"
+          candidate="$RUNNER_TEMP/package-0.2.50/podlaz_0.2.50_linux_amd64.deb"
+          harness=scripts/e2e/hosted-maintained-package-upgrade.sh
+          test "$(tail -n1 "$harness")" = 'main "$@"'
+          # Only the previous CLI changed since the maintained 0.2.42 baseline.
+          # 0.2.47 and 0.2.49 use import + profile show + connect. Validation
+          # is part of connect. Keep the original live checks and teardown.
+          wrapper="$(mktemp scripts/e2e/upgrade-XXXXXX)"
+          trap 'rm -f -- "$wrapper"' EXIT
+          sed '$d' "$harness" >"$wrapper"
+          cat >>"$wrapper" <<'SOURCE_CLI'
+          prepare_guest_user_state() {
+            local uri selector
+            guest_exec install -d -o e2e -g e2e -m 0700 \
+              "$GUEST_XDG" "$GUEST_XDG/config" "$GUEST_XDG/state" "$GUEST_XDG/cache" "$GUEST_PRIVATE"
+            uri="$(guest_exec cat /run/podlaz-synthetic-xray/client-uri)"
+            run_guest_user /usr/bin/podlaz import "$uri" >"$PRIVATE_ROOT/import.stdout" 2>"$PRIVATE_ROOT/import.stderr"
+            selector="$(sed -n 's/^Profile: //p' "$PRIVATE_ROOT/import.stdout")"
+            [[ -n "$selector" && "$selector" != *$'\n'* ]]
+            run_guest_user /usr/bin/podlaz profile show "$selector" >"$PRIVATE_ROOT/profile.stdout" 2>"$PRIVATE_ROOT/profile.stderr"
+            profile_id="$(sed -n 's/^ID: //p' "$PRIVATE_ROOT/profile.stdout")"
+            [[ -n "$profile_id" && "$profile_id" != *$'\n'* ]]
+          }
+          connect_on_previous_release() {
+            run_guest_user /usr/bin/podlaz connect "$profile_id" >"$PRIVATE_ROOT/connect.stdout" 2>"$PRIVATE_ROOT/connect.stderr"
+          }
+          # Add a profile identity check to both exact session ID observations.
+          capture_network_session_id() {
+            local active
+            active="$(guest_exec jq -er '.profile_id' "$GUEST_PRIVATE/status.json")" || return 1
+            [[ "$active" == "$profile_id" ]] || return 1
+            guest_exec jq -er '.session_id | select(type == "string" and length > 0)' /run/podlaz/network-session-continuation.json | tr -d '[:space:]'
+          }
+          main "$@"
+          SOURCE_CLI
+          bash -n "$wrapper"
+          bash "$wrapper" "$candidate" "$previous"
+
+      - name: Validate the standard public upgrade report
+        id: evidence
+        if: always()
+        env:
+          E2E_TMP_ROOT: ${{ runner.temp }}/podlaz-maintained-upgrade-private
+          E2E_ARTIFACT_DIR: ${{ runner.temp }}/podlaz-maintained-upgrade-public
+        run: |
+          set -euo pipefail
+          bash scripts/e2e/hosted-maintained-package-upgrade.sh validate-report
+          report="$E2E_ARTIFACT_DIR/hosted-maintained-package-upgrade.txt"
+          test -f "$report" && test ! -L "$report"
+          grep -Fxq 'artifact.privacy=pass' "$report"
+          grep -Fxq 'maintained.same_network_session=pass' "$report"
+          grep -Fxq 'maintained.privacy_continuous=pass' "$report"
+          grep -Fxq 'maintained.post_upgrade_traffic=pass' "$report"
+
+      - name: Remove private guest state
+        id: private_cleanup
+        if: always()
+        run: sudo -n rm -rf -- "$RUNNER_TEMP/podlaz-maintained-upgrade-private"
+
+      - name: Upload the validated public summary only
+        if: ${{ always() && steps.evidence.outcome == 'success' && steps.private_cleanup.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: podlaz-live-upgrade-${{ matrix.version }}-to-0.2.50
+          path: ${{ runner.temp }}/podlaz-maintained-upgrade-public/hosted-maintained-package-upgrade.txt
+          if-no-files-found: error
+          retention-days: 7
