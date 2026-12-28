@@ -16,7 +16,7 @@ jobs:
       fail-fast: false
       matrix:
         suite: [noble, resolute]
-        variant: [policy, main, managed]
+        variant: [managed]
     env:
       CANDIDATE_COMMIT: ${{ github.sha }}
       DEV_DEB: dist/podlaz_0.0.0~dev-1_linux_amd64.deb

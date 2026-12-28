@@ -55,6 +55,33 @@ class NaturalConnectivity(unittest.TestCase):
                     exact.replace(identity, "other")]:
             self.assertFalse(probe.owns_active_l3(bad, identity))
 
+    @patch.object(probe, "verify_child_link")
+    @patch.object(probe, "active_l3", return_value=True)
+    @patch.object(probe, "l3_profiles", side_effect=[[], ["test-id:probe-l3:tun"]])
+    @patch.object(probe, "uuid4", return_value="test-id")
+    @patch.object(probe, "run")
+    def test_gatewayless_nm_route_explicitly_requests_global_scope(self, run, *_):
+        self.assertEqual(probe.activate_l3(None, 9, ["192.0.2.2"]), "test-id")
+        add = run.call_args_list[0].args
+        self.assertEqual(add[add.index("ipv4.routes") + 1], "0.0.0.0/0 scope=0 table=254")
+        self.assertEqual(add[add.index("ipv4.route-metric") + 1], "1")
+
+    def test_managed_route_inventory_is_bounded_and_never_relaxes_authority(self):
+        route = {"dev": "pztun0", "dst": "default", "metric": 1, "protocol": "static"}
+        self.assertTrue(probe.managed_default([route]))
+        for bad in [{"scope": "link"}, {"gateway": "192.0.2.2"}, {"metric": 20001},
+                    {"protocol": "boot"}, {"table": "other"}, {"flags": ["linkdown"]}]:
+            self.assertFalse(probe.managed_default([{**route, **bad}]))
+        self.assertFalse(probe.managed_default([route, route]))
+        penalty = probe.summarize_defaults([{**route, "scope": "link", "metric": 20001}])
+        self.assertIn("scope=link", penalty)
+        self.assertIn("metric=20001", penalty)
+        invalid = probe.summarize_defaults([{"gateway": "192.0.2.2", "scope": "secret",
+                                             "table": "secret", "protocol": "secret",
+                                             "metric": "secret", "type": "secret"}])
+        self.assertNotIn("192.0.2.2", invalid)
+        self.assertNotIn("secret", invalid)
+
     def test_rejects_replaced_persistent_or_unrelated_links(self):
         live = {"ifindex": 9, "ifname": "pztun0", "mtu": 1500,
                 "linkinfo": {"info_kind": "tun", "info_data": {"type": "tun", "persist": False}}}

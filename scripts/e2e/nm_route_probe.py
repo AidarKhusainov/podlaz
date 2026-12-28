@@ -78,12 +78,59 @@ def matches_default(route, table):
             and route.get("metric") == 1 and str(route.get("table", "main")) == table)
 
 
-def has_tun_default(table):
+def tun_defaults():
     # iproute2 suppresses the "dev" field when the kernel dump already
     # filters by oif. Read all routes to verify the complete tuple ourselves.
     routes = json.loads(run("ip", "-4", "-j", "route", "show", "table", "all"))
-    defaults = [r for r in routes if r.get("dst") == "default" and r.get("dev") == TUN]
+    return [r for r in routes if r.get("dst") == "default" and r.get("dev") == TUN]
+
+
+def has_tun_default(table):
+    defaults = tun_defaults()
     return len(defaults) == 1 and matches_default(defaults[0], table)
+
+
+def managed_default(defaults):
+    return (len(defaults) == 1 and matches_default(defaults[0], "main")
+            and defaults[0].get("protocol") == "static" and not defaults[0].get("flags")
+            and not any(key in defaults[0] for key in ("gateway", "via", "nexthops", "nhid")))
+
+
+def summarize_defaults(defaults):
+    # Never print raw netlink data, addresses, names or profile identifiers.
+    result = f"tun-default-count={len(defaults)}"
+    if len(defaults) != 1:
+        return result
+    route = defaults[0]
+    for key, default, allowed in (
+        ("table", "main", ("main",)), ("type", "unicast", ("unicast",)),
+        ("scope", "global", ("global", "link", "host")),
+        ("protocol", "boot", ("static", "boot", "kernel", "dhcp")),
+    ):
+        value = route.get(key, default)
+        result += f" {key}={value if value in allowed else 'other'}"
+    metric = route.get("metric")
+    result += f" metric={metric if type(metric) is int and 0 <= metric < 2**32 else 'unknown'}"
+    return result + f" gateway={'gateway' in route} flags={bool(route.get('flags'))}"
+
+
+def check_managed_default(child, identity, uid, phase):
+    # NM adds 20000 to a default metric until its own connectivity check
+    # succeeds. Keep the pre-use bound and never accept a penalized route.
+    deadline = time.monotonic() + 30
+    previous = None
+    while True:
+        require(active_l3(uid))
+        verify_child_link(child, identity)
+        defaults = tun_defaults()
+        summary = summarize_defaults(defaults)
+        if summary != previous:
+            print(summary + f" tun-connectivity={online(TUN)}", flush=True)
+            previous = summary
+        if managed_default(defaults):
+            return
+        require(phase == "before" and time.monotonic() < deadline)
+        time.sleep(0.5)
 
 
 def scoped_dns(link):
@@ -206,10 +253,13 @@ def activate_l3(child, identity, nameservers):
     verify_child_link(child, identity)
     uid = str(uuid4())
     require(not any(row.startswith(uid + ":") or ":probe-l3:" in row for row in l3_profiles()))
+    # NetworkManager defaults a route without a gateway to scope link.
+    # Request RT_SCOPE_UNIVERSE (0) explicitly, as in the direct main control.
     run("nmcli", "connection", "add", "save", "no", "type", "tun", "ifname", TUN,
         "con-name", "probe-l3", "connection.uuid", uid, "connection.autoconnect", "no",
         "tun.mode", "tun", "tun.pi", "no", "ipv4.method", "manual",
-        "ipv4.addresses", "192.0.2.1/30", "ipv4.routes", "0.0.0.0/0", "ipv4.route-metric", "1",
+        "ipv4.addresses", "192.0.2.1/30", "ipv4.routes", "0.0.0.0/0 scope=0 table=254",
+        "ipv4.route-metric", "1",
         "ipv4.dns", ",".join(nameservers), "ipv4.dns-priority", "-30000",
         "ipv4.dns-search", "~.", "ipv6.method", "disabled")
     require(l3_profiles().count(f"{uid}:probe-l3:tun") == 1)
@@ -291,23 +341,15 @@ add rule inet {GUARD} output counter drop comment "blocked"
             for phase in ("before", "after"):
                 stage("verify-" + phase)
                 require(child.poll() is None and socket.if_nametoindex(TUN) == identity)
-                if mode == "managed":
-                    require(active_l3(uid))
-                    verify_child_link(child, identity)
                 stage("default-" + phase)
-                if phase == "before":
+                if mode == "managed":
+                    check_managed_default(child, identity, uid, phase)
+                elif phase == "before":
                     filtered = json.loads(run("ip", "-4", "-j", "route", "show", "table", "all", "default", "dev", TUN))
                     print("filtered-default-count=" + str(len(filtered)) + " device-present="
                           + str(any("dev" in row for row in filtered)), flush=True)
-                if mode == "managed" and phase == "before":
-                    # NM applies a temporary +20000 metric while initial
-                    # connectivity is pending. Require actual metric 1 before use.
-                    deadline = time.monotonic() + 30
-                    while not has_tun_default(table):
-                        require(time.monotonic() < deadline)
-                        verify_child_link(child, identity)
-                        time.sleep(0.5)
-                require(has_tun_default(table))
+                if mode != "managed":
+                    require(has_tun_default(table))
                 for options, want in [((), TUN), (("oif", UPLINK, "mark", str(MARK)), UPLINK)]:
                     stage(("bound-underlay-" if options else "unbound-default-") + phase)
                     result = json.loads(run("ip", "-4", "-j", "route", "get", uri.hostname, *options))
