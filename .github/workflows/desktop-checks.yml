@@ -17,4 +17,6 @@ jobs:
           go-version-file: go.mod
           cache-dependency-path: go.sum
       - name: Check protection before handoff
-        run: go test ./internal/daemon -run '^(TestPrivacyEnvelopeUnchangedReplacementRequiresLiveProof|TestTunRevalidationLifecycleRechecksUnprovenReplacement)$' -count=1
+        run: |
+          gofmt -d internal/daemon
+          go test ./internal/daemon -run 'PrivacyEnvelope|ProtectedReplacement|TunRevalidationLifecycle|ProtectedGeneration|DegradedRebuild' -count=1

@@ -9,6 +9,15 @@ import (
 	"github.com/AidarKhusainov/podlaz/internal/api"
 )
 
+// The original barrier could not be verified before any replacement mutation.
+type unverifiedReplacementProtectionError struct{ cause error }
+
+func (e unverifiedReplacementProtectionError) Error() string {
+	return "Unable to switch VPN profiles. Podlaz could not verify the existing VPN protection. Run podlaz status and podlaz debug doctor --tun."
+}
+
+func (e unverifiedReplacementProtectionError) Unwrap() error { return e.cause }
+
 // A failed exact rollback must not be mistaken for a restored session.
 type protectedReplacementCleanupError struct{ cause error }
 
