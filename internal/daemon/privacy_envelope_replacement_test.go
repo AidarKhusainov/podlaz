@@ -12,6 +12,50 @@ import (
 	"github.com/AidarKhusainov/podlaz/internal/network/planner"
 )
 
+func TestPrivacyEnvelopeUnchangedReplacementRequiresLiveProof(t *testing.T) {
+	for _, kind := range []string{"endpoint", "mark"} {
+		t.Run(kind, func(t *testing.T) {
+			dir, manager, process, session := issue262ProtectedReplacementFixture(t, "active", true)
+			store := newNetworkSessionStateStore(dir, fixedBootID("boot-a"))
+			plan := privacyLifecycleTunPlanForTest()
+			if kind == "mark" {
+				plan.EgressMark = 1234
+				protection := testArmedPrivacyProtection()
+				protection.CompositionVersion = privacyEnvelopeMarkedCompositionVersion
+				protection.BootstrapIPv4 = nil
+				protection.EgressMarks = []uint32{plan.EgressMark}
+				if err := store.SetProtection(&protection); err != nil {
+					t.Fatal(err)
+				}
+			}
+			target := session.Request
+			target.Profile.ID = "profile-replacement"
+			target.Handoff = api.HandoffReplacePodlaz
+			pending, err := store.BeginOrResume(target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			source, err := loadProtectedTunReplacementSource(dir, manager, process, pending)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, cause := range []error{errors.New("missing or foreign privacy envelope"), nil} {
+				executor := &privacyEnvelopeExecutorStub{verifyErr: cause}
+				lifecycle, err := prepareProtectedTunReplacement(context.Background(), store, source, plan, executor)
+				if !errors.Is(err, cause) || (lifecycle == nil) != (cause != nil) {
+					t.Fatalf("prepared=%v err=%v with live verification result %v", lifecycle != nil, err, cause)
+				}
+				if !reflect.DeepEqual(executor.events, []string{"verify"}) {
+					t.Fatalf("unchanged barrier must be verified without mutation, got %v", executor.events)
+				}
+				if current, exists, err := store.Load(); err != nil || !exists || !reflect.DeepEqual(current, pending) {
+					t.Fatalf("verification changed exact replacement authority: %v", err)
+				}
+			}
+		})
+	}
+}
+
 func TestPrivacyEnvelopePrepareReplacementAddsNewEndpointBeforeDataPlaneReplacement(t *testing.T) {
 	store, replacementPlan := seededPrivacyReplacementState(t)
 	executor := newPrivacyEnvelopeReplacementExecutorStub()
